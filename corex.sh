@@ -12,7 +12,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.3.0"
+VERSION="1.4.0"
 # Set this to your repo's raw URL after publishing, so printed commands are one-liners.
 RAW_URL="https://raw.githubusercontent.com/kouroxsh/corex-tunnel/main/corex.sh"
 
@@ -30,6 +30,8 @@ TUNNEL_PORT=8443;  TUNNEL_PORT_SET=0
 USER_PORT=2083;    USER_PORT_SET=0
 TRANSPORT="ws"        # ws | xhttp | tcp
 MODE="standalone"     # standalone | panel
+DIRECTION="reverse"   # reverse: Kharej dials Iran | direct: Iran dials Kharej
+KHAREJ_IP=""
 PANEL=""              # panel mode: auto | marzban | marzneshin | pasarguard | xui
 PUBLIC_IP=""
 TOKEN=""
@@ -98,7 +100,7 @@ run_step() {
 usage() {
   cat <<EOF
 
-  ${BOLD}CoreX Tunnel $VERSION${N} — Xray reverse tunnel (Iran entry ⇠ Kharej exit)
+  ${BOLD}CoreX Tunnel $VERSION${N} — Xray tunnel, Iran entry ⇄ Kharej exit (reverse or direct)
 
   ${BOLD}Easiest:${N} run with no arguments for the interactive menu.
 
@@ -113,8 +115,9 @@ usage() {
 
   ${BOLD}Options for iran${N}
     --mode standalone|panel   panel = use the Xray of your panel
+    --direct --kharej-ip IP   direct tunnel: Iran connects to Kharej (default: reverse)
     --panel NAME              marzban | marzneshin | pasarguard | xui  (default: auto-detect)
-    --tunnel-port N           port the Kharej server connects to   (default 8443)
+    --tunnel-port N           tunnel port (on Iran; on Kharej if --direct) (default 8443)
     --user-port N             port your users connect to            (default 2083)
     --transport ws|xhttp|tcp  user transport                        (default ws)
     --public-ip IP            Iran IP for the token (auto-detected)
@@ -137,6 +140,8 @@ while [[ $# -gt 0 ]]; do
     --mode)        MODE="${2:?}"; shift 2 ;;
     --panel)       PANEL="${2:?}"; MODE=panel; shift 2 ;;
     --public-ip)   PUBLIC_IP="${2:?}"; shift 2 ;;
+    --direct)      DIRECTION=direct; shift ;;
+    --kharej-ip)   KHAREJ_IP="${2:?}"; DIRECTION=direct; shift 2 ;;
     --token)       TOKEN="${2:?}"; shift 2 ;;
     --no-tune)     DO_TUNE=0; shift ;;
     --xray-zip)    XRAY_ZIP="${2:?}"; shift 2 ;;
@@ -521,11 +526,14 @@ panel_rewrite() {  # add | del
   command -v jq >/dev/null || run_step "Installing jq" pkg_install jq
   jq -e '.inbounds' "$cfg" >/dev/null 2>&1 || { warn "could not read $cfg as plain JSON"; return 1; }
   if [[ "$1" == add ]]; then
-    jq --argjson ib "$(tunnel_inbound_json)" '
-      .inbounds = ([.inbounds[]? | select(.tag != "corex-in")] + [$ib])
+    local ib='null' ob='null'
+    if [[ "$DIRECTION" == direct ]]; then ob="$(tunnel_outbound_json)"; else ib="$(tunnel_inbound_json)"; fi
+    jq --argjson ib "$ib" --argjson ob "$ob" --arg to "$(tunnel_target)" '
+      .inbounds = ([.inbounds[]? | select(.tag != "corex-in")] + (if $ib then [$ib] else [] end))
+      | .outbounds = ([.outbounds[]? | select(.tag != "corex-out")] + (if $ob then [$ob] else [] end))
       | .routing = (.routing // {})
       | .routing.rules = [.routing.rules[]? | select(.ruleTag != "corex")]
-      | .routing.rules += [{ "type": "field", "ruleTag": "corex", "outboundTag": "r-out",
+      | .routing.rules += [{ "type": "field", "ruleTag": "corex", "outboundTag": $to,
           "inboundTag": [ .inbounds[] | .tag // empty | select(. != "corex-in" and (test("^api"; "i") | not)) ] }]
     ' "$cfg" >"$tmp" || { rm -f "$tmp"; return 1; }
     [[ "$(jq '.routing.rules[-1].inboundTag | length' "$tmp")" -gt 0 ]] \
@@ -536,6 +544,7 @@ panel_rewrite() {  # add | del
     fi
   else
     jq '.inbounds = [.inbounds[]? | select(.tag != "corex-in")]
+        | .outbounds = [.outbounds[]? | select(.tag != "corex-out")]
         | if .routing.rules then .routing.rules = [.routing.rules[] | select(.ruleTag != "corex")] else . end
        ' "$cfg" >"$tmp" || { rm -f "$tmp"; return 1; }
   fi
@@ -560,6 +569,19 @@ panel_restart() {
   fi
 }
 
+# reverse: the panel must open the tunnel port · direct: the container must stay up
+panel_is_up() {
+  if [[ "$DIRECTION" == reverse ]]; then wait_port "$TUNNEL_PORT" 60; return; fi
+  local i up=0
+  for (( i = 0; i < 20; i++ )); do
+    sleep 1
+    if [[ "$(docker inspect -f '{{.State.Running}}' "$PANEL_CT" 2>/dev/null)" == true ]]; then
+      up=$((up + 1)); (( up >= 8 )) && return 0
+    else up=0; fi
+  done
+  return 1
+}
+
 wait_port() {  # wait_port PORT SECONDS
   local i; for (( i = 0; i < $2; i++ )); do port_in_use "$1" && return 0; sleep 1; done; return 1
 }
@@ -576,7 +598,7 @@ panel_apply() {
   fi
   panel_rewrite add || return 1
   dry && return 0
-  if [[ "$PANEL" == marzban ]]; then
+  if [[ "$PANEL" == marzban && "$DIRECTION" == reverse ]]; then
     marzban_exclude add || warn "could not edit $PANEL_ENV — add  XRAY_EXCLUDE_INBOUND_TAGS = \"corex-in\"  there yourself"
   fi
   if ! panel_use_core; then
@@ -586,12 +608,12 @@ panel_apply() {
     return 1
   fi
   run_step "Restarting $(panel_name "$PANEL")" panel_restart || true
-  if wait_port "$TUNNEL_PORT" 60; then
+  if panel_is_up; then
     ok "Added the tunnel to $(panel_name "$PANEL") ${D}(all user inbounds now exit via Kharej)${N}"
     rm -f "$snap" "$env_snap" "$STATE_DIR/panel-compose.before"
     return 0
   fi
-  warn "the panel did not open port $TUNNEL_PORT — undoing the change"
+  warn "the panel did not come up with the tunnel — undoing the change"
   cat "$snap" >"$PANEL_CFG"
   [[ -f "$env_snap" ]] && cat "$env_snap" >"$PANEL_ENV"
   [[ -n "$compose" ]] && cat "$STATE_DIR/panel-compose.before" >"$compose"
@@ -652,7 +674,15 @@ detect_ip() {
   ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}'
 }
 
-make_token() { printf 'cx1:%s' "$(printf '%s|%s|%s|%s' "$PUBLIC_IP" "$TUNNEL_PORT" "$TUNNEL_UUID" "$TUNNEL_ENC" | base64 -w0)"; }
+# reverse: IRAN-IP|port|uuid|encryption       (Kharej is the client)
+# direct:  d|KHAREJ-IP|port|uuid|decryption   (Kharej is the server)
+make_token() {
+  if [[ "${DIRECTION:-reverse}" == direct ]]; then
+    printf 'cx1:%s' "$(printf 'd|%s|%s|%s|%s' "$KHAREJ_IP" "$TUNNEL_PORT" "$TUNNEL_UUID" "$TUNNEL_DEC" | base64 -w0)"
+  else
+    printf 'cx1:%s' "$(printf '%s|%s|%s|%s' "$PUBLIC_IP" "$TUNNEL_PORT" "$TUNNEL_UUID" "$TUNNEL_ENC" | base64 -w0)"
+  fi
+}
 
 # ---------- JSON builders ----------
 tunnel_inbound_json() {
@@ -671,6 +701,26 @@ tunnel_inbound_json() {
 EOF
 }
 
+# direct mode, Iran side: the tunnel is a plain outbound to Kharej
+tunnel_outbound_json() {
+  cat <<EOF
+{
+  "tag": "corex-out",
+  "protocol": "vless",
+  "settings": {
+    "address": "$KHAREJ_IP",
+    "port": $TUNNEL_PORT,
+    "id": "$TUNNEL_UUID",
+    "encryption": "$TUNNEL_ENC"
+  },
+  "streamSettings": { "network": "raw", "sockopt": { "tcpKeepAliveIdle": 60, "tcpKeepAliveInterval": 20 } }
+}
+EOF
+}
+
+# tag of the outbound that user traffic is sent to
+tunnel_target() { [[ "${DIRECTION:-reverse}" == direct ]] && echo corex-out || echo r-out; }
+
 user_stream_json() {
   case "$TRANSPORT" in
     ws)    printf '{ "network": "ws", "wsSettings": { "path": "%s" } }' "$USER_PATH" ;;
@@ -685,7 +735,7 @@ write_iran_standalone_config() {
 {
   "log": { "loglevel": "warning" },
   "inbounds": [
-    $(tunnel_inbound_json),
+    $([[ "$DIRECTION" == direct ]] || printf '%s,' "$(tunnel_inbound_json)")
     {
       "tag": "user-in",
       "listen": "0.0.0.0",
@@ -707,11 +757,12 @@ write_iran_standalone_config() {
     }
   ],
   "outbounds": [
+    $([[ "$DIRECTION" == direct ]] && printf '%s,' "$(tunnel_outbound_json)")
     { "tag": "block", "protocol": "blackhole" }
   ],
   "routing": {
     "rules": [
-      { "type": "field", "inboundTag": ["user-in", "test-socks"], "outboundTag": "r-out" }
+      { "type": "field", "inboundTag": ["user-in", "test-socks"], "outboundTag": "$(tunnel_target)" }
     ]
   }
 }
@@ -721,6 +772,46 @@ EOF
 
 write_kharej_config() {
   local f; f="$(mktemp --suffix=.json)"
+  if [[ "$DIRECTION" == direct ]]; then
+    cat > "$f" <<EOF
+{
+  "log": { "loglevel": "warning" },
+  "inbounds": [
+    {
+      "tag": "corex-in",
+      "listen": "0.0.0.0",
+      "port": $TUNNEL_PORT,
+      "protocol": "vless",
+      "settings": {
+        "clients": [ { "id": "$TUNNEL_UUID", "email": "corex-iran" } ],
+        "decryption": "$TUNNEL_DEC"
+      },
+      "streamSettings": { "network": "raw", "sockopt": { "tcpKeepAliveIdle": 60, "tcpKeepAliveInterval": 20 } }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": "freedom",
+      "settings": {
+        "finalRules": [
+          { "action": "block", "ip": ["geoip:private"] },
+          { "action": "allow" }
+        ]
+      },
+      "streamSettings": { "sockopt": { "domainStrategy": "UseIPv4" } }
+    },
+    { "tag": "block", "protocol": "blackhole" }
+  ],
+  "routing": {
+    "rules": [
+      { "type": "field", "inboundTag": ["corex-in"], "outboundTag": "direct" }
+    ]
+  }
+}
+EOF
+    echo "$f"; return 0
+  fi
   cat > "$f" <<EOF
 {
   "log": { "loglevel": "warning" },
@@ -791,11 +882,14 @@ print_client_link() {
 cmd_iran() {
   need_root; validate_common
   if [[ -f "$STATE_FILE" ]]; then die "already set up. Use '$(self_cmd) status', or uninstall first to start over."; fi
-  title "Setting up the IRAN server ${D}(${MODE})${N}"
+  if [[ "$DIRECTION" == direct ]]; then
+    is_ipv4 "$KHAREJ_IP" || die "direct mode needs the Kharej server's IP:  --kharej-ip 1.2.3.4"
+  fi
+  title "Setting up the IRAN server ${D}(${MODE} · ${DIRECTION})${N}"
   : >>"$LOG"
 
   # pick free ports automatically unless the user chose them
-  if port_in_use "$TUNNEL_PORT"; then
+  if [[ "$DIRECTION" == reverse ]] && port_in_use "$TUNNEL_PORT"; then
     [[ $TUNNEL_PORT_SET -eq 0 ]] || die "port $TUNNEL_PORT is already in use"
     TUNNEL_PORT="$(next_free_port "$TUNNEL_PORT")"
   fi
@@ -824,28 +918,32 @@ cmd_iran() {
     USER_PATH="/$(openssl rand -hex 6)"
   fi
   PANEL_AUTO=0
-  save_state ROLE MODE PANEL PANEL_AUTO PUBLIC_IP TUNNEL_PORT USER_PORT TRANSPORT TUNNEL_UUID TUNNEL_DEC TUNNEL_ENC USER_UUID USER_DEC USER_ENC USER_PATH
+  save_state ROLE MODE DIRECTION KHAREJ_IP PANEL PANEL_AUTO PUBLIC_IP TUNNEL_PORT USER_PORT TRANSPORT TUNNEL_UUID TUNNEL_DEC TUNNEL_ENC USER_UUID USER_DEC USER_ENC USER_PATH
   ok "Generated fresh keys ${D}(VLESS + ML-KEM/X25519 encryption)${N}"
 
   if [[ "$MODE" == standalone ]]; then
     backup_config
     apply_config "$(write_iran_standalone_config)"
-    open_firewall "$TUNNEL_PORT" "$USER_PORT"
+    if [[ "$DIRECTION" == reverse ]]; then open_firewall "$TUNNEL_PORT" "$USER_PORT"; else open_firewall "$USER_PORT"; fi
   else
     if [[ "$PANEL" == marzban || "$PANEL" == marzneshin ]]; then
-      open_firewall "$TUNNEL_PORT"
+      [[ "$DIRECTION" == reverse ]] && open_firewall "$TUNNEL_PORT"
       if panel_apply; then PANEL_AUTO=1
       else warn "could not add the tunnel automatically — follow the steps below"; fi
-      save_state ROLE MODE PANEL PANEL_AUTO PUBLIC_IP TUNNEL_PORT USER_PORT TRANSPORT TUNNEL_UUID TUNNEL_DEC TUNNEL_ENC USER_UUID USER_DEC USER_ENC USER_PATH
+      save_state ROLE MODE DIRECTION KHAREJ_IP PANEL PANEL_AUTO PUBLIC_IP TUNNEL_PORT USER_PORT TRANSPORT TUNNEL_UUID TUNNEL_DEC TUNNEL_ENC USER_UUID USER_DEC USER_ENC USER_PATH
     else
-      open_firewall "$TUNNEL_PORT"
+      [[ "$DIRECTION" == reverse ]] && open_firewall "$TUNNEL_PORT"
     fi
   fi
   tune_network
   install_self
 
   echo; hr
-  printf '  %s %sIRAN server is ready%s  %stunnel port %s%s' "$TICK" "$BOLD$G" "$N" "$D" "$TUNNEL_PORT" "$N"
+  if [[ "$DIRECTION" == direct ]]; then
+    printf '  %s %sIRAN server is ready%s  %stunnel → Kharej %s:%s%s' "$TICK" "$BOLD$G" "$N" "$D" "$KHAREJ_IP" "$TUNNEL_PORT" "$N"
+  else
+    printf '  %s %sIRAN server is ready%s  %stunnel port %s%s' "$TICK" "$BOLD$G" "$N" "$D" "$TUNNEL_PORT" "$N"
+  fi
   [[ "$MODE" == standalone ]] && printf '  %s·  user port %s%s' "$D" "$USER_PORT" "$N"
   echo; hr
 
@@ -873,23 +971,30 @@ print_panel_snippet() {
     [[ -n "$tags" ]] || tags='"YOUR-INBOUND-TAG"'
   fi
   {
-    echo "=== 1) Add this object to \"inbounds\" ==="
-    tunnel_inbound_json
+    if [[ "$DIRECTION" == direct ]]; then
+      echo "=== 1) Add this object to \"outbounds\" ==="
+      tunnel_outbound_json
+    else
+      echo "=== 1) Add this object to \"inbounds\" ==="
+      tunnel_inbound_json
+    fi
     echo
     echo "=== 2) Add this rule at the END of \"routing\".\"rules\" (list your user inbounds' tags) ==="
-    echo "{ \"type\": \"field\", \"ruleTag\": \"corex\", \"inboundTag\": [$tags], \"outboundTag\": \"r-out\" }"
-    case "$PANEL" in
-      marzban)
-        echo; echo "=== 3) Keep the tunnel out of user management: add this line to ${PANEL_ENV:-/opt/marzban/.env} ==="
-        echo 'XRAY_EXCLUDE_INBOUND_TAGS = "corex-in"'
-        echo "    then run:  marzban restart" ;;
-      pasarguard)
-        echo; echo "=== 3) In the same core, put  corex-in  in \"Exclude inbound tags\" ==="
-        echo "    The tunnel port opens on the node server. If the node is another server,"
-        echo "    run this script there instead, or pass --public-ip NODE-IP." ;;
-      marzneshin)
-        echo; echo "=== 3) Do not add the 'corex-in' inbound to any service ===" ;;
-    esac
+    echo "{ \"type\": \"field\", \"ruleTag\": \"corex\", \"inboundTag\": [$tags], \"outboundTag\": \"$(tunnel_target)\" }"
+    if [[ "$DIRECTION" == reverse ]]; then
+      case "$PANEL" in
+        marzban)
+          echo; echo "=== 3) Keep the tunnel out of user management: add this line to ${PANEL_ENV:-/opt/marzban/.env} ==="
+          echo 'XRAY_EXCLUDE_INBOUND_TAGS = "corex-in"'
+          echo "    then run:  marzban restart" ;;
+        pasarguard)
+          echo; echo "=== 3) In the same core, put  corex-in  in \"Exclude inbound tags\" ==="
+          echo "    The tunnel port opens on the node server. If the node is another server,"
+          echo "    run this script there instead, or pass --public-ip NODE-IP." ;;
+        marzneshin)
+          echo; echo "=== 3) Do not add the 'corex-in' inbound to any service ===" ;;
+      esac
+    fi
   } > "$f"
   chmod 600 "$f"
   label "STEP 1 ${ARROW}${BOLD}${C} add this to your panel ${D}($where)${N}"
@@ -898,15 +1003,15 @@ print_panel_snippet() {
 }
 
 print_panel_notes() {
-  case "$PANEL" in
-    marzban)
-      printf '\n  %sThe tunnel inbound is hidden from users (XRAY_EXCLUDE_INBOUND_TAGS).\n' "$D"
-      printf '  New inbound later? Run %s%s panel-sync%s%s so it uses the tunnel too.\n' "$N$C" "$(self_cmd)" "$N" "$D"
-      printf '  Marzban nodes get the same config: users on a node need their own tunnel.%s\n' "$N" ;;
-    marzneshin)
-      printf '\n  %sIn Marzneshin, do %snot%s%s add the corex-in inbound to any service.\n' "$D" "$N$BOLD" "$N" "$D"
-      printf '  New inbound later? Run %s%s panel-sync%s%s so it uses the tunnel too.%s\n' "$N$C" "$(self_cmd)" "$N" "$D" "$N" ;;
-  esac
+  echo
+  if [[ "$DIRECTION" == reverse ]]; then
+    case "$PANEL" in
+      marzban)    printf '  %sThe tunnel inbound is hidden from users (XRAY_EXCLUDE_INBOUND_TAGS).%s\n' "$D" "$N" ;;
+      marzneshin) printf '  %sIn Marzneshin, do %snot%s%s add the corex-in inbound to any service.%s\n' "$D" "$N$BOLD" "$N" "$D" "$N" ;;
+    esac
+    [[ "$PANEL" == marzban ]] && printf '  %sMarzban nodes get the same config: users on a node need their own tunnel.%s\n' "$D" "$N"
+  fi
+  printf '  %sNew inbound later? Run %s%s panel-sync%s%s so it uses the tunnel too.%s\n' "$D" "$N$C" "$(self_cmd)" "$N" "$D" "$N"
 }
 
 cmd_panel_sync() {
@@ -925,22 +1030,59 @@ cmd_kharej() {
   [[ -n "$TOKEN" ]] || die "missing token — copy it from the Iran server's output"
   [[ "$TOKEN" == cx1:* ]] || die "that doesn't look like an corex token (it starts with cx1:)"
   local raw; raw="$(printf '%s' "${TOKEN#cx1:}" | base64 -d 2>/dev/null)" || die "token is damaged — copy the whole line again"
-  IFS='|' read -r IRAN_IP TUNNEL_PORT TUNNEL_UUID TUNNEL_ENC <<<"$raw"
-  if ! { is_ipv4 "$IRAN_IP" && is_port "$TUNNEL_PORT" && [[ -n "$TUNNEL_UUID" && -n "$TUNNEL_ENC" ]]; }; then
-    die "token is damaged — copy the whole line again"
+  IRAN_IP=""; TUNNEL_ENC=""; TUNNEL_DEC=""
+  if [[ "$raw" == d\|* ]]; then
+    DIRECTION=direct
+    IFS='|' read -r _ KHAREJ_IP TUNNEL_PORT TUNNEL_UUID TUNNEL_DEC <<<"$raw"
+    { is_ipv4 "$KHAREJ_IP" && is_port "$TUNNEL_PORT" && [[ -n "$TUNNEL_UUID" && -n "$TUNNEL_DEC" ]]; } \
+      || die "token is damaged — copy the whole line again"
+  else
+    DIRECTION=reverse
+    IFS='|' read -r IRAN_IP TUNNEL_PORT TUNNEL_UUID TUNNEL_ENC <<<"$raw"
+    { is_ipv4 "$IRAN_IP" && is_port "$TUNNEL_PORT" && [[ -n "$TUNNEL_UUID" && -n "$TUNNEL_ENC" ]]; } \
+      || die "token is damaged — copy the whole line again"
   fi
 
-  title "Setting up the KHAREJ server ${D}(→ Iran $IRAN_IP:$TUNNEL_PORT)${N}"
+  if [[ "$DIRECTION" == direct ]]; then
+    title "Setting up the KHAREJ server ${D}(direct · Iran connects to :$TUNNEL_PORT)${N}"
+    port_in_use "$TUNNEL_PORT" && die "port $TUNNEL_PORT is busy here. On the Iran server: uninstall, then set up again with another tunnel port."
+  else
+    title "Setting up the KHAREJ server ${D}(→ Iran $IRAN_IP:$TUNNEL_PORT)${N}"
+  fi
   : >>"$LOG"
   install_deps
   install_xray
   ROLE=kharej; MODE=""
-  save_state ROLE MODE IRAN_IP TUNNEL_PORT TUNNEL_UUID TUNNEL_ENC
+  save_state ROLE MODE DIRECTION IRAN_IP KHAREJ_IP TUNNEL_PORT TUNNEL_UUID TUNNEL_ENC TUNNEL_DEC
   backup_config
   apply_config "$(write_kharej_config)"
+  [[ "$DIRECTION" == direct ]] && open_firewall "$TUNNEL_PORT"
   tune_network
   install_self
   dry && return 0
+
+  if [[ "$DIRECTION" == direct ]]; then
+    local me; me="$(detect_ip || true)"
+    if is_ipv4 "$me" && [[ "$me" != "$KHAREJ_IP" ]]; then
+      warn "this server's IP looks like $me, but the token says $KHAREJ_IP — check the IP you gave the Iran server"
+    fi
+    echo; hr
+    if wait_port "$TUNNEL_PORT" 5; then
+      printf '  %s %sKHAREJ server is ready%s  %slistening on :%s for the Iran server%s
+' "$TICK" "$BOLD$G" "$N" "$D" "$TUNNEL_PORT" "$N"
+    else
+      printf '  %s %sXray is not listening on :%s%s
+' "$CROSS" "$BOLD$Y" "$TUNNEL_PORT" "$N"
+    fi
+    hr
+    printf '
+  %sNow run %s%s status%s%s on the Iran server to test the tunnel.%s
+' "$W" "$C" "corex" "$N" "$W" "$N"
+    printf '  %sPort %s must be open on this server (datacenter firewall too).%s
+
+' "$D" "$TUNNEL_PORT" "$N"
+    return 0
+  fi
 
   local i connected=0 frames=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
   for i in $(seq 1 100); do
@@ -963,16 +1105,24 @@ cmd_kharej() {
 
 cmd_status() {
   load_state
-  title "CoreX Tunnel status ${D}· ${ROLE}${MODE:+ · $MODE}${N}"
+  title "CoreX Tunnel status ${D}· ${ROLE}${MODE:+ · $MODE} · ${DIRECTION}${N}"
   dry && return 0
   if [[ "${MODE:-}" == panel ]]; then info "Xray is managed by your panel ${D}($(panel_name "${PANEL:-xui}"))${N}"
   elif systemctl is-active --quiet xray 2>/dev/null; then ok "Xray service running"
   else printf '  %s Xray service is NOT running  %s(journalctl -u xray -n 30)%s\n' "$CROSS" "$D" "$N"; fi
 
-  if [[ "$ROLE" == iran ]]; then
+  if [[ "$ROLE" == iran && "$DIRECTION" == direct ]]; then
+    if timeout 5 bash -c "exec 3<>/dev/tcp/$KHAREJ_IP/$TUNNEL_PORT" 2>/dev/null; then
+      ok "Kharej $KHAREJ_IP:$TUNNEL_PORT is reachable"
+    else
+      printf '  %s Cannot reach Kharej %s:%s  %s(firewall, or the route blocks Iran → abroad)%s\n' "$CROSS" "$KHAREJ_IP" "$TUNNEL_PORT" "$D" "$N"
+    fi
+  elif [[ "$ROLE" == iran ]]; then
     local n; n="$(ss -Htn state established "( sport = :$TUNNEL_PORT )" 2>/dev/null | wc -l)"
     if [[ "$n" -gt 0 ]]; then ok "Kharej connected on :$TUNNEL_PORT ${D}($n connection(s))${N}"
     else printf '  %s Kharej is NOT connected on :%s\n' "$CROSS" "$TUNNEL_PORT"; fi
+  fi
+  if [[ "$ROLE" == iran ]]; then
     if [[ "$MODE" == standalone ]]; then
       local t0 t1 exit_ip="" try
       for try in 1 2 3; do   # a fresh tunnel needs a moment to register
@@ -983,6 +1133,13 @@ cmd_status() {
       done
       if is_ipv4 "$exit_ip"; then ok "Internet through tunnel ${D}(exit IP $exit_ip, $(( (t1 - t0) / 1000000 )) ms)${N}"
       else printf '  %s Test request through the tunnel failed\n' "$CROSS"; fi
+    fi
+  elif [[ "$DIRECTION" == direct ]]; then
+    if port_in_use "$TUNNEL_PORT"; then
+      local n; n="$(ss -Htn state established "( sport = :$TUNNEL_PORT )" 2>/dev/null | wc -l)"
+      ok "Listening on :$TUNNEL_PORT ${D}($n connection(s) from Iran right now)${N}"
+    else
+      printf '  %s NOT listening on :%s\n' "$CROSS" "$TUNNEL_PORT"
     fi
   else
     if ss -Htn state established "( dport = :$TUNNEL_PORT )" 2>/dev/null | grep -q "$IRAN_IP"; then
@@ -1014,8 +1171,9 @@ cmd_uninstall() {
     if [[ "${PANEL_AUTO:-0}" -eq 1 ]]; then
       if ! dry; then panel_locate >/dev/null; panel_remove; fi
     else
-      warn "remove the 'corex-in' inbound and the 'corex' rule from your panel"
-      [[ "${PANEL:-}" == marzban ]] && warn "and 'corex-in' from XRAY_EXCLUDE_INBOUND_TAGS in Marzban's .env"
+      if [[ "$DIRECTION" == direct ]]; then warn "remove the 'corex-out' outbound and the 'corex' rule from your panel"
+      else warn "remove the 'corex-in' inbound and the 'corex' rule from your panel"; fi
+      [[ "${PANEL:-}" == marzban && "$DIRECTION" == reverse ]] && warn "and 'corex-in' from XRAY_EXCLUDE_INBOUND_TAGS in Marzban's .env"
     fi
   elif ! dry; then
     if [[ $PURGE -eq 1 ]]; then
@@ -1087,9 +1245,25 @@ wizard_iran() {
   local m adv
   ask m "Mode" "1"
   [[ "$m" == 2 ]] && MODE=panel || MODE=standalone
+  echo
+  printf '    %s1)%s Reverse  %s(recommended · Kharej connects to Iran)%s\n' "$C" "$N" "$D" "$N"
+  printf '    %s2)%s Direct   %s(Iran connects to Kharej · only if your route allows it)%s\n\n' "$C" "$N" "$D" "$N"
+  local d
+  ask d "Tunnel" "1"
+  if [[ "$d" == 2 ]]; then
+    DIRECTION=direct
+    local t
+    for t in 1 2 3; do is_ipv4 "$KHAREJ_IP" && break; ask KHAREJ_IP "Kharej server IP" ""; done
+    is_ipv4 "$KHAREJ_IP" || { warn "that is not an IPv4 address"; pause; return; }
+  fi
   ask adv "Use recommended settings?" "Y/n"
   if [[ "$adv" =~ ^[Nn] ]]; then
-    ask TUNNEL_PORT "Tunnel port (Kharej connects here)" "$TUNNEL_PORT"; TUNNEL_PORT_SET=1
+    if [[ "$DIRECTION" == direct ]]; then
+      ask TUNNEL_PORT "Tunnel port (opened on Kharej)" "$TUNNEL_PORT"
+    else
+      ask TUNNEL_PORT "Tunnel port (Kharej connects here)" "$TUNNEL_PORT"
+    fi
+    TUNNEL_PORT_SET=1
     if [[ "$MODE" == standalone ]]; then
       ask USER_PORT "User port" "$USER_PORT"; USER_PORT_SET=1
       ask TRANSPORT "Transport (ws / xhttp / tcp)" "$TRANSPORT"

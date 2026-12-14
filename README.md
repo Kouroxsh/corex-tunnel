@@ -1,6 +1,6 @@
 # CoreX Tunnel
 
-CoreX Tunnel is a bash script that sets up an Xray VLESS reverse tunnel between a server in Iran and a server abroad ("Kharej").
+CoreX Tunnel is a bash script that sets up an Xray VLESS tunnel between a server in Iran and a server abroad ("Kharej"). The default is a reverse tunnel. A direct tunnel is also available (see [Direct mode](#direct-mode)).
 
 On many Iranian networks, a connection that starts in Iran and goes to a foreign IP gets cut or throttled after the handshake, upload especially. A connection that starts abroad and comes into Iran usually doesn't. So here the Kharej server dials into the Iran server and keeps that connection open. User traffic that reaches the Iran server goes back through it and exits abroad.
 
@@ -51,6 +51,29 @@ iperf3 -c <IRAN-IP> -p 5201 -t 5 -R
 
 If both directions are fast, the tunnel will be too. If not, this script won't help.
 
+## Direct mode
+
+In direct mode the Iran server connects to the Kharej server, like a normal outbound. Use it when your route from Iran to abroad is not cut, or when the Iran server can't accept incoming connections.
+
+The Iran server still generates the keys. You give it the Kharej IP, and the token tells the Kharej server which port to listen on:
+
+```bash
+# Iran (or pick 2 at the "Tunnel" prompt in the menu)
+corex iran --direct --kharej-ip <KHAREJ-IP>
+# Kharej
+corex kharej --token 'cx1:...'
+# Iran
+corex status
+```
+
+Differences from reverse mode:
+
+- The tunnel port (`8443` by default) is opened on the Kharej server, not on the Iran server.
+- On Iran, `status` checks that the Kharej port is reachable, then sends a test request through the tunnel.
+- In panel mode, the script adds an outbound named `corex-out` instead of the `corex-in` inbound, so nothing needs to be hidden from user links.
+
+To test the route, run the iperf3 check below with the roles swapped: server on Kharej, client on Iran.
+
 ## With a panel
 
 If the Iran server runs a panel, pick `1` and then Panel mode. The script detects the panel itself. After that, traffic from all user inbounds goes through the tunnel, and you keep managing users in the panel as before.
@@ -65,9 +88,9 @@ If the Iran server runs a panel, pick `1` and then Panel mode. The script detect
 Notes for Marzban and Marzneshin:
 
 - Their default images ship Xray 24.12 and 25.2. The reverse tunnel needs 25.10.15 or newer. The script puts a current Xray in the panel's data folder and points `XRAY_EXECUTABLE_PATH` at it, the same thing `marzban core-update` does.
-- Files are backed up to `/etc/corex/` before any change, and the new config is tested with the panel's own Xray. If the panel doesn't open the tunnel port after the restart, the changes are rolled back.
+- Files are backed up to `/etc/corex/` before any change, and the new config is tested with the panel's own Xray. If the panel doesn't come back up with the tunnel after the restart, the changes are rolled back.
 - After adding inbounds later, run `corex panel-sync`.
-- Marzban and PasarGuard push the same config to their nodes. Users connected to a node don't go through this tunnel, because the Kharej server only connects to the main server.
+- Marzban and PasarGuard push the same config to their nodes. In reverse mode, users connected to a node don't go through this tunnel, because the Kharej server only connects to the main server. In direct mode, nodes also connect to the Kharej server.
 
 ## Without the menu
 
@@ -75,6 +98,7 @@ Notes for Marzban and Marzneshin:
 corex iran                          # standalone
 corex iran --mode panel             # use the panel on this server
 corex iran --transport xhttp --user-port 443
+corex iran --direct --kharej-ip 1.2.3.4   # Iran connects to Kharej
 corex kharej --token 'cx1:...'
 corex status                        # on Iran, also sends a test request through the tunnel
 corex token | link                  # print the Kharej command / client link again
@@ -85,6 +109,7 @@ corex uninstall [--purge]           # --purge also removes Xray
 | Option | Description |
 |---|---|
 | `--panel marzban\|marzneshin\|pasarguard\|xui` | pick the panel instead of auto-detecting it |
+| `--direct --kharej-ip IP` | direct tunnel, Iran connects to Kharej |
 | `--tunnel-port`, `--user-port` | default `8443` and `2083` |
 | `--transport ws\|xhttp\|tcp` | user transport, default `ws` |
 | `--public-ip` | Iran IP put in the token, detected by default |
@@ -95,6 +120,7 @@ corex uninstall [--purge]           # --purge also removes Xray
 ## Troubleshooting
 
 - **`status` says Kharej is not connected:** the tunnel port has to be open on the Iran server, including in the datacenter's firewall. On the Kharej server, check `journalctl -u xray -n 50`.
+- **Direct mode, `Cannot reach Kharej`:** the port has to be open on the Kharej server. If it is and the test still fails, the route from Iran is being filtered. Use reverse mode.
 - **`generated Xray config is invalid`:** the Xray on that server is too old.
 - **The client app won't connect:** update it (it needs VLESS encryption support), or try `--transport tcp`.
 - **`blocked by a finalrule` in the Kharej log:** the config was edited by hand. The `freedom` outbound needs `{"action":"allow"}` in `finalRules`.
