@@ -12,7 +12,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.4.0"
+VERSION="1.5.0"
 # Set this to your repo's raw URL after publishing, so printed commands are one-liners.
 RAW_URL="https://raw.githubusercontent.com/kouroxsh/corex-tunnel/main/corex.sh"
 
@@ -31,6 +31,7 @@ USER_PORT=2083;    USER_PORT_SET=0
 TRANSPORT="ws"        # ws | xhttp | tcp
 MODE="standalone"     # standalone | panel
 DIRECTION="reverse"   # reverse: Kharej dials Iran | direct: Iran dials Kharej
+LINK="xray"           # xray: VLESS tunnel | ikev2: IPsec tunnel in the kernel (personal use)
 KHAREJ_IP=""
 PANEL=""              # panel mode: auto | marzban | marzneshin | pasarguard | xui
 PUBLIC_IP=""
@@ -116,6 +117,7 @@ usage() {
   ${BOLD}Options for iran${N}
     --mode standalone|panel   panel = use the Xray of your panel
     --direct --kharej-ip IP   direct tunnel: Iran connects to Kharej (default: reverse)
+    --ikev2                   IKEv2/IPsec tunnel instead of Xray (personal use, see below)
     --panel NAME              marzban | marzneshin | pasarguard | xui  (default: auto-detect)
     --tunnel-port N           tunnel port (on Iran; on Kharej if --direct) (default 8443)
     --user-port N             port your users connect to            (default 2083)
@@ -126,6 +128,12 @@ usage() {
     --no-tune         skip BBR / TCP tuning
     --xray-zip FILE   install Xray from a local zip (GitHub blocked)
     --dry-run DIR     only write config + state into DIR, change nothing
+
+  ${BOLD}IKEv2 tunnel${N}
+    The link between the servers runs in the Linux kernel (strongSwan), so it is fast
+    and light on CPU. But IKE and ESP are easy for filtering systems to recognize.
+    Recommended for personal use, not for selling to many users. Users still connect
+    to Xray on the Iran server as usual.
 
 EOF
 }
@@ -141,6 +149,7 @@ while [[ $# -gt 0 ]]; do
     --panel)       PANEL="${2:?}"; MODE=panel; shift 2 ;;
     --public-ip)   PUBLIC_IP="${2:?}"; shift 2 ;;
     --direct)      DIRECTION=direct; shift ;;
+    --ikev2)       LINK=ikev2; shift ;;
     --kharej-ip)   KHAREJ_IP="${2:?}"; DIRECTION=direct; shift 2 ;;
     --token)       TOKEN="${2:?}"; shift 2 ;;
     --no-tune)     DO_TUNE=0; shift ;;
@@ -185,6 +194,7 @@ validate_common() {
   [[ "$TUNNEL_PORT" != "$USER_PORT" ]] || die "tunnel port and user port must differ"
   case "$TRANSPORT" in ws|xhttp|tcp) ;; *) die "invalid transport: $TRANSPORT (ws, xhttp, tcp)" ;; esac
   case "$MODE" in standalone|panel) ;; *) die "invalid mode: $MODE (standalone, panel)" ;; esac
+  case "$LINK" in xray|ikev2) ;; *) die "invalid tunnel type: $LINK (xray, ikev2)" ;; esac
 }
 need_root() { dry || [[ $EUID -eq 0 ]] || die "please run as root:  sudo -i  then run the command again"; }
 
@@ -360,6 +370,257 @@ install_self() {
   return 0
 }
 
+# ---------- IKEv2 tunnel (strongSwan, route-based with an XFRM interface) ----------
+# Iran's Xray sends user traffic from 10.88.0.1; a policy route puts it into corex0,
+# the kernel encrypts it to Kharej, and Kharej NATs it out to the internet.
+IKE_IF="corex0"; IKE_IFID=136; IKE_TABLE=188; IKE_PREF=3188
+IKE_IRAN_ADDR="10.88.0.1"; IKE_KHAREJ_ADDR="10.88.0.2"
+IKE_NET_BIN="/usr/local/sbin/corex-ike-net"
+IKE_NET_UNIT="/etc/systemd/system/corex-ike-net.service"
+IKE_CHECK_UNIT="/etc/systemd/system/corex-ike-check"   # .service + .timer, initiator only
+IKE_PERSONAL_NOTE="IKEv2 is easy for filtering systems to recognize: use it for personal use, not for selling to many users."
+
+swan_dir() {
+  if dry; then echo "$STATE_DIR"; return; fi
+  if [[ -d /etc/swanctl ]]; then echo /etc/swanctl; elif [[ -d /etc/strongswan/swanctl ]]; then echo /etc/strongswan/swanctl
+  else echo /etc/swanctl; fi
+}
+swan_conf() { if dry; then echo "$STATE_DIR/swanctl-corex.conf"; else echo "$(swan_dir)/conf.d/corex.conf"; fi; }
+swan_svc() {
+  local u
+  for u in strongswan strongswan-swanctl; do
+    systemctl cat "$u.service" >/dev/null 2>&1 && { echo "$u"; return 0; }
+  done
+  echo strongswan
+}
+
+install_strongswan() {
+  dry && return 0
+  if command -v swanctl >/dev/null && systemctl cat "$(swan_svc).service" >/dev/null 2>&1 && command -v iptables >/dev/null; then
+    ok "strongSwan already installed"; return 0
+  fi
+  if command -v apt-get >/dev/null; then
+    run_step "Installing strongSwan" pkg_install strongswan-swanctl charon-systemd iptables
+  else
+    run_step "Installing strongSwan" pkg_install strongswan iptables \
+      || die "could not install strongSwan (on RHEL-like systems enable EPEL first)"
+  fi
+  command -v swanctl >/dev/null || die "strongSwan install failed (log: $LOG)"
+}
+
+# 1 if this server starts the IKE connection
+ike_initiator() { [[ ( "$ROLE" == iran && "$DIRECTION" == direct ) || ( "$ROLE" == kharej && "$DIRECTION" == reverse ) ]]; }
+
+ike_conf() {
+  local my_id peer_id lts rts raddr start dpd extra=""
+  if [[ "$ROLE" == iran ]]; then
+    my_id=@corex-iran; peer_id=@corex-kharej; lts="$IKE_IRAN_ADDR/32"; rts=0.0.0.0/0
+    if [[ "$DIRECTION" == direct ]]; then raddr="$KHAREJ_IP"; else raddr=%any; fi
+  else
+    my_id=@corex-kharej; peer_id=@corex-iran; lts=0.0.0.0/0; rts="$IKE_IRAN_ADDR/32"; raddr="$IRAN_IP"
+  fi
+  if ike_initiator; then start=start; dpd=restart; extra=$'\n    keyingtries = 0'
+  else start=none; dpd=clear; fi
+  cat <<EOF
+# written by corex — IKEv2 tunnel between the Iran and Kharej servers
+connections {
+  corex {
+    version = 2
+    remote_addrs = $raddr
+    proposals = aes128gcm16-prfsha256-ecp256,aes256gcm16-prfsha384-ecp384,aes256-sha256-modp2048,default
+    encap = yes
+    dpd_delay = 10s
+    unique = replace$extra
+    local {
+      auth = psk
+      id = $my_id
+    }
+    remote {
+      auth = psk
+      id = $peer_id
+    }
+    children {
+      corex {
+        local_ts = $lts
+        remote_ts = $rts
+        esp_proposals = aes128gcm16,aes256gcm16,aes256-sha256,default
+        if_id_in = $IKE_IFID
+        if_id_out = $IKE_IFID
+        start_action = $start
+        close_action = $start
+        dpd_action = $dpd
+      }
+    }
+  }
+}
+secrets {
+  ike-corex {
+    id-iran = @corex-iran
+    id-kharej = @corex-kharej
+    secret = 0x$IKE_PSK
+  }
+}
+EOF
+}
+
+# the XFRM interface, routes and (Kharej) NAT; run by a systemd unit at boot
+ike_net_script() {
+  cat <<EOF
+#!/bin/sh
+# written by corex — network side of the IKEv2 tunnel ($ROLE)
+IF=$IKE_IF; IFID=$IKE_IFID
+WAN=\$(ip -4 route show default | awk '{print \$5; exit}')
+case "\$1" in
+  check)   # reconnect if the tunnel is down (the other side may not have been ready)
+    swanctl --list-sas --ike corex 2>/dev/null | grep -q INSTALLED || swanctl --initiate --child corex --timeout 20 >/dev/null 2>&1
+    exit 0
+    ;;
+  up)
+    modprobe xfrm_interface 2>/dev/null || true
+    ip link del \$IF 2>/dev/null || true
+    ip link add \$IF type xfrm dev "\$WAN" if_id \$IFID
+    ip link set \$IF mtu 1400 up
+    sysctl -qw net.ipv4.conf.\$IF.rp_filter=2
+EOF
+  if [[ "$ROLE" == iran ]]; then
+    cat <<EOF
+    ip addr add $IKE_IRAN_ADDR/32 dev \$IF
+    ip route replace default dev \$IF table $IKE_TABLE
+    ip rule del pref $IKE_PREF 2>/dev/null || true
+    ip rule add pref $IKE_PREF from $IKE_IRAN_ADDR lookup $IKE_TABLE
+    ;;
+  down)
+    ip rule del pref $IKE_PREF 2>/dev/null || true
+    ip route flush table $IKE_TABLE 2>/dev/null || true
+    ip link del \$IF 2>/dev/null || true
+    ;;
+esac
+EOF
+  else
+    cat <<EOF
+    ip addr add $IKE_KHAREJ_ADDR/32 dev \$IF
+    ip route replace $IKE_IRAN_ADDR/32 dev \$IF
+    sysctl -qw net.ipv4.ip_forward=1
+    iptables -t nat -C POSTROUTING -s $IKE_IRAN_ADDR/32 ! -o \$IF -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s $IKE_IRAN_ADDR/32 ! -o \$IF -j MASQUERADE
+    for d in -i -o; do
+      iptables -C FORWARD \$d \$IF -j ACCEPT 2>/dev/null || iptables -I FORWARD \$d \$IF -j ACCEPT
+      iptables -t mangle -C FORWARD \$d \$IF -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -t mangle -A FORWARD \$d \$IF -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+    done
+    ;;
+  down)
+    iptables -t nat -D POSTROUTING -s $IKE_IRAN_ADDR/32 ! -o \$IF -j MASQUERADE 2>/dev/null || true
+    for d in -i -o; do
+      iptables -D FORWARD \$d \$IF -j ACCEPT 2>/dev/null || true
+      iptables -t mangle -D FORWARD \$d \$IF -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+    done
+    ip link del \$IF 2>/dev/null || true
+    ;;
+esac
+EOF
+  fi
+}
+
+ike_setup() {
+  if dry; then
+    ike_conf > "$(swan_conf)"; ike_net_script > "$STATE_DIR/corex-ike-net"
+    ok "dry-run: wrote $(swan_conf) and $STATE_DIR/corex-ike-net"; return 0
+  fi
+  local conf; conf="$(swan_conf)"
+  mkdir -p "${conf%/*}"
+  ( umask 077; ike_conf > "$conf" )
+  ike_net_script > "$IKE_NET_BIN"; chmod 755 "$IKE_NET_BIN"
+  cat > "$IKE_NET_UNIT" <<EOF
+[Unit]
+Description=CoreX IKEv2 tunnel interface
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$IKE_NET_BIN up
+ExecStop=$IKE_NET_BIN down
+[Install]
+WantedBy=multi-user.target
+EOF
+  if ike_initiator; then
+    printf '[Unit]\nDescription=CoreX IKEv2 tunnel reconnect\n[Service]\nType=oneshot\nExecStart=%s check\n' "$IKE_NET_BIN" > "$IKE_CHECK_UNIT.service"
+    printf '[Unit]\nDescription=CoreX IKEv2 tunnel reconnect\n[Timer]\nOnBootSec=30s\nOnUnitActiveSec=20s\n[Install]\nWantedBy=timers.target\n' > "$IKE_CHECK_UNIT.timer"
+  fi
+  systemctl daemon-reload
+  if ike_initiator; then systemctl enable --now corex-ike-check.timer >/dev/null 2>&1 || true; fi
+  systemctl enable corex-ike-net >/dev/null 2>&1 || true
+  systemctl restart corex-ike-net || die "could not create the $IKE_IF interface (log: journalctl -u corex-ike-net)"
+  local svc; svc="$(swan_svc)"
+  systemctl enable "$svc" >/dev/null 2>&1 || true
+  if systemctl is-active --quiet "$svc"; then
+    swanctl --load-all >>"$LOG" 2>&1 || die "strongSwan rejected the tunnel config (log: $LOG)"
+  else
+    systemctl restart "$svc" || die "strongSwan failed to start (journalctl -u $svc)"
+    sleep 2
+  fi
+  ok "IKEv2 tunnel configured ${D}($IKE_IF · $(ike_initiator && echo "this server connects" || echo "waiting for the other server"))${N}"
+}
+
+ike_is_up() { swanctl --list-sas --ike corex 2>/dev/null | grep -q 'INSTALLED'; }
+
+ike_wait() {  # ike_wait SECONDS
+  local i frames=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
+  ike_initiator && swanctl --initiate --child corex --timeout "$1" >>"$LOG" 2>&1 &
+  for (( i = 0; i < $1 * 5; i++ )); do
+    ike_is_up && { [[ -t 1 ]] && printf '\r\e[K'; return 0; }
+    [[ -t 1 ]] && printf '\r  %s%s%s Waiting for the IKEv2 tunnel ...' "$C" "${frames[i % 10]}" "$N"
+    sleep 0.2
+  done
+  [[ -t 1 ]] && printf '\r\e[K'
+  return 1
+}
+
+ike_status() {
+  local sa peer bytes
+  sa="$(swanctl --list-sas --ike corex 2>/dev/null || true)"
+  if grep -q INSTALLED <<<"$sa"; then
+    peer="$(grep -oE "remote '[^']+' @ [0-9.]+" <<<"$sa" | head -1 | awk '{print $NF}')"
+    bytes="$(awk '/ in  /{i=$3} / out /{o=$3} END{printf "in %.1f MB · out %.1f MB", i/1048576, o/1048576}' <<<"$sa")"
+    ok "IKEv2 tunnel is up ${D}(peer $peer · $bytes)${N}"
+  elif grep -q ESTABLISHED <<<"$sa"; then
+    printf '  %s IKEv2 connected, but the tunnel is not installed yet\n' "$CROSS"
+  else
+    printf '  %s IKEv2 tunnel is DOWN  %s(journalctl -u %s -n 30)%s\n' "$CROSS" "$D" "$(swan_svc)" "$N"
+    if ike_initiator; then
+      printf '    %sUDP 500 and 4500 must be open on the other server, and the route must allow IPsec.%s\n' "$D" "$N"
+    fi
+  fi
+  ip link show "$IKE_IF" >/dev/null 2>&1 || printf '  %s interface %s is missing  %s(systemctl restart corex-ike-net)%s\n' "$CROSS" "$IKE_IF" "$D" "$N"
+}
+
+ike_remove() {
+  dry && return 0
+  swanctl --terminate --ike corex --force >>"$LOG" 2>&1 || true
+  rm -f "$(swan_conf)"
+  if systemctl is-active --quiet "$(swan_svc)"; then
+    swanctl --load-conns >>"$LOG" 2>&1 || true
+    swanctl --load-creds --clear >>"$LOG" 2>&1 || true
+  fi
+  systemctl disable --now corex-ike-check.timer >/dev/null 2>&1 || true
+  systemctl disable --now corex-ike-net >/dev/null 2>&1 || true
+  rm -f "$IKE_NET_UNIT" "$IKE_NET_BIN" "$IKE_CHECK_UNIT.service" "$IKE_CHECK_UNIT.timer"
+  systemctl daemon-reload
+  ok "Removed the IKEv2 tunnel ${D}(strongSwan itself is left installed)${N}"
+}
+
+open_firewall_udp() {
+  dry && return 0
+  local p
+  if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+    for p in "$@"; do ufw allow "$p/udp" >/dev/null; done
+    ok "Firewall (ufw): opened UDP ${*}"
+  elif command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+    for p in "$@"; do firewall-cmd -q --permanent --add-port="$p/udp"; done
+    firewall-cmd -q --reload
+    ok "Firewall (firewalld): opened UDP ${*}"
+  fi
+}
+
 # ---------- panels: Marzban / Marzneshin / PasarGuard / x-ui ----------
 MIN_XRAY="25.10.15"        # first Xray with the VLESS reverse proxy
 PANEL_CT=""; PANEL_XRAY=""; PANEL_CFG=""; PANEL_CFG_IN=""; PANEL_DIR=""; PANEL_ENV=""; NO_XRAY=0
@@ -449,7 +710,7 @@ panel_locate() {
   local v; v="$(xr version 2>/dev/null | awk 'NR==1{print $2}')"
   [[ -n "$v" ]] || die "could not run the panel's Xray ($PANEL_XRAY)"
   ok "Found $(panel_name "$PANEL") ${D}(Xray $v${PANEL_CT:+ · container $PANEL_CT})${N}"
-  if ! ver_ge "$v" "$MIN_XRAY"; then
+  if [[ "$LINK" != ikev2 ]] && ! ver_ge "$v" "$MIN_XRAY"; then
     if [[ "$PANEL" == marzban || "$PANEL" == marzneshin ]]; then
       panel_fetch_core
       v="$(xr version 2>/dev/null | awk 'NR==1{print $2}')"
@@ -676,8 +937,11 @@ detect_ip() {
 
 # reverse: IRAN-IP|port|uuid|encryption       (Kharej is the client)
 # direct:  d|KHAREJ-IP|port|uuid|decryption   (Kharej is the server)
+# ikev2:   i|r-or-d|IRAN-IP|KHAREJ-IP|psk     (KHAREJ-IP empty when reverse)
 make_token() {
-  if [[ "${DIRECTION:-reverse}" == direct ]]; then
+  if [[ "${LINK:-xray}" == ikev2 ]]; then
+    printf 'cx1:%s' "$(printf 'i|%s|%s|%s|%s' "${DIRECTION:0:1}" "$PUBLIC_IP" "$KHAREJ_IP" "$IKE_PSK" | base64 -w0)"
+  elif [[ "${DIRECTION:-reverse}" == direct ]]; then
     printf 'cx1:%s' "$(printf 'd|%s|%s|%s|%s' "$KHAREJ_IP" "$TUNNEL_PORT" "$TUNNEL_UUID" "$TUNNEL_DEC" | base64 -w0)"
   else
     printf 'cx1:%s' "$(printf '%s|%s|%s|%s' "$PUBLIC_IP" "$TUNNEL_PORT" "$TUNNEL_UUID" "$TUNNEL_ENC" | base64 -w0)"
@@ -702,7 +966,25 @@ EOF
 }
 
 # direct mode, Iran side: the tunnel is a plain outbound to Kharej
+# ikev2: a freedom outbound that sends from the tunnel address (routed into corex0)
 tunnel_outbound_json() {
+  if [[ "${LINK:-xray}" == ikev2 ]]; then
+    cat <<EOF
+{
+  "tag": "corex-out",
+  "protocol": "freedom",
+  "sendThrough": "$IKE_IRAN_ADDR",
+  "settings": {
+    "finalRules": [
+      { "action": "block", "ip": ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16"] },
+      { "action": "allow" }
+    ]
+  },
+  "streamSettings": { "sockopt": { "domainStrategy": "UseIPv4" } }
+}
+EOF
+    return 0
+  fi
   cat <<EOF
 {
   "tag": "corex-out",
@@ -719,7 +1001,10 @@ EOF
 }
 
 # tag of the outbound that user traffic is sent to
-tunnel_target() { [[ "${DIRECTION:-reverse}" == direct ]] && echo corex-out || echo r-out; }
+tunnel_target() { [[ "${DIRECTION:-reverse}" == direct || "${LINK:-xray}" == ikev2 ]] && echo corex-out || echo r-out; }
+# ikev2: Xray resolves names itself (1.1.1.1 through the tunnel), not with Iran's DNS
+ike_dns_json() { printf '{ "servers": ["1.1.1.1", "8.8.8.8"], "queryStrategy": "UseIPv4", "tag": "corex-dns" }'; }
+uses_outbound() { [[ "${DIRECTION:-reverse}" == direct || "${LINK:-xray}" == ikev2 ]]; }
 
 user_stream_json() {
   case "$TRANSPORT" in
@@ -735,7 +1020,7 @@ write_iran_standalone_config() {
 {
   "log": { "loglevel": "warning" },
   "inbounds": [
-    $([[ "$DIRECTION" == direct ]] || printf '%s,' "$(tunnel_inbound_json)")
+    $(uses_outbound || printf '%s,' "$(tunnel_inbound_json)")
     {
       "tag": "user-in",
       "listen": "0.0.0.0",
@@ -757,12 +1042,12 @@ write_iran_standalone_config() {
     }
   ],
   "outbounds": [
-    $([[ "$DIRECTION" == direct ]] && printf '%s,' "$(tunnel_outbound_json)")
+    $(uses_outbound && printf '%s,' "$(tunnel_outbound_json)")
     { "tag": "block", "protocol": "blackhole" }
-  ],
+  ],$([[ "$LINK" == ikev2 ]] && printf '\n  "dns": %s,' "$(ike_dns_json)")
   "routing": {
     "rules": [
-      { "type": "field", "inboundTag": ["user-in", "test-socks"], "outboundTag": "$(tunnel_target)" }
+      { "type": "field", "inboundTag": ["user-in", "test-socks"$([[ "$LINK" == ikev2 ]] && printf ', "corex-dns"')], "outboundTag": "$(tunnel_target)" }
     ]
   }
 }
@@ -885,11 +1170,12 @@ cmd_iran() {
   if [[ "$DIRECTION" == direct ]]; then
     is_ipv4 "$KHAREJ_IP" || die "direct mode needs the Kharej server's IP:  --kharej-ip 1.2.3.4"
   fi
-  title "Setting up the IRAN server ${D}(${MODE} · ${DIRECTION})${N}"
+  title "Setting up the IRAN server ${D}(${MODE} · ${DIRECTION}$([[ "$LINK" == ikev2 ]] && echo " · IKEv2"))${N}"
   : >>"$LOG"
+  [[ "$LINK" == ikev2 ]] && warn "$IKE_PERSONAL_NOTE"
 
   # pick free ports automatically unless the user chose them
-  if [[ "$DIRECTION" == reverse ]] && port_in_use "$TUNNEL_PORT"; then
+  if [[ "$LINK" == xray && "$DIRECTION" == reverse ]] && port_in_use "$TUNNEL_PORT"; then
     [[ $TUNNEL_PORT_SET -eq 0 ]] || die "port $TUNNEL_PORT is already in use"
     TUNNEL_PORT="$(next_free_port "$TUNNEL_PORT")"
   fi
@@ -905,41 +1191,53 @@ cmd_iran() {
   else
     install_xray
   fi
+  [[ "$LINK" == ikev2 ]] && install_strongswan
 
   [[ -n "$PUBLIC_IP" ]] || PUBLIC_IP="$(detect_ip)"
   is_ipv4 "$PUBLIC_IP" || die "could not detect this server's public IPv4 — pass --public-ip"
   ok "Public IP ${D}$PUBLIC_IP${N}"
 
   ROLE=iran
-  TUNNEL_UUID="$(gen_uuid)"; gen_vlessenc; TUNNEL_DEC="$VLESS_DEC"; TUNNEL_ENC="$VLESS_ENC"
+  TUNNEL_UUID=""; TUNNEL_DEC=""; TUNNEL_ENC=""; IKE_PSK=""
+  if [[ "$LINK" == ikev2 ]]; then IKE_PSK="$(openssl rand -hex 32)"
+  else TUNNEL_UUID="$(gen_uuid)"; gen_vlessenc; TUNNEL_DEC="$VLESS_DEC"; TUNNEL_ENC="$VLESS_ENC"; fi
   USER_UUID=""; USER_DEC=""; USER_ENC=""; USER_PATH=""
   if [[ "$MODE" == standalone ]]; then
     USER_UUID="$(gen_uuid)"; gen_vlessenc; USER_DEC="$VLESS_DEC"; USER_ENC="$VLESS_ENC"
     USER_PATH="/$(openssl rand -hex 6)"
   fi
   PANEL_AUTO=0
-  save_state ROLE MODE DIRECTION KHAREJ_IP PANEL PANEL_AUTO PUBLIC_IP TUNNEL_PORT USER_PORT TRANSPORT TUNNEL_UUID TUNNEL_DEC TUNNEL_ENC USER_UUID USER_DEC USER_ENC USER_PATH
-  ok "Generated fresh keys ${D}(VLESS + ML-KEM/X25519 encryption)${N}"
+  save_state ROLE MODE LINK DIRECTION KHAREJ_IP PANEL PANEL_AUTO PUBLIC_IP TUNNEL_PORT USER_PORT TRANSPORT TUNNEL_UUID TUNNEL_DEC TUNNEL_ENC IKE_PSK USER_UUID USER_DEC USER_ENC USER_PATH
+  if [[ "$LINK" == ikev2 ]]; then ok "Generated fresh keys ${D}(IKEv2 pre-shared key)${N}"
+  else ok "Generated fresh keys ${D}(VLESS + ML-KEM/X25519 encryption)${N}"; fi
 
+  if [[ "$LINK" == ikev2 ]]; then
+    ike_setup
+    [[ "$DIRECTION" == reverse ]] && open_firewall_udp 500 4500
+  fi
   if [[ "$MODE" == standalone ]]; then
     backup_config
     apply_config "$(write_iran_standalone_config)"
-    if [[ "$DIRECTION" == reverse ]]; then open_firewall "$TUNNEL_PORT" "$USER_PORT"; else open_firewall "$USER_PORT"; fi
+    if [[ "$LINK" == xray && "$DIRECTION" == reverse ]]; then open_firewall "$TUNNEL_PORT" "$USER_PORT"; else open_firewall "$USER_PORT"; fi
   else
-    if [[ "$PANEL" == marzban || "$PANEL" == marzneshin ]]; then
+    if [[ "$LINK" == xray && ( "$PANEL" == marzban || "$PANEL" == marzneshin ) ]]; then
       [[ "$DIRECTION" == reverse ]] && open_firewall "$TUNNEL_PORT"
       if panel_apply; then PANEL_AUTO=1
       else warn "could not add the tunnel automatically — follow the steps below"; fi
-      save_state ROLE MODE DIRECTION KHAREJ_IP PANEL PANEL_AUTO PUBLIC_IP TUNNEL_PORT USER_PORT TRANSPORT TUNNEL_UUID TUNNEL_DEC TUNNEL_ENC USER_UUID USER_DEC USER_ENC USER_PATH
+      save_state ROLE MODE LINK DIRECTION KHAREJ_IP PANEL PANEL_AUTO PUBLIC_IP TUNNEL_PORT USER_PORT TRANSPORT TUNNEL_UUID TUNNEL_DEC TUNNEL_ENC IKE_PSK USER_UUID USER_DEC USER_ENC USER_PATH
     else
-      [[ "$DIRECTION" == reverse ]] && open_firewall "$TUNNEL_PORT"
+      [[ "$LINK" == xray && "$DIRECTION" == reverse ]] && open_firewall "$TUNNEL_PORT"
     fi
   fi
   tune_network
   install_self
 
   echo; hr
-  if [[ "$DIRECTION" == direct ]]; then
+  if [[ "$LINK" == ikev2 && "$DIRECTION" == direct ]]; then
+    printf '  %s %sIRAN server is ready%s  %sIKEv2 → Kharej %s%s' "$TICK" "$BOLD$G" "$N" "$D" "$KHAREJ_IP" "$N"
+  elif [[ "$LINK" == ikev2 ]]; then
+    printf '  %s %sIRAN server is ready%s  %sIKEv2 · waiting for Kharej on UDP 500/4500%s' "$TICK" "$BOLD$G" "$N" "$D" "$N"
+  elif [[ "$DIRECTION" == direct ]]; then
     printf '  %s %sIRAN server is ready%s  %stunnel → Kharej %s:%s%s' "$TICK" "$BOLD$G" "$N" "$D" "$KHAREJ_IP" "$TUNNEL_PORT" "$N"
   else
     printf '  %s %sIRAN server is ready%s  %stunnel port %s%s' "$TICK" "$BOLD$G" "$N" "$D" "$TUNNEL_PORT" "$N"
@@ -971,7 +1269,7 @@ print_panel_snippet() {
     [[ -n "$tags" ]] || tags='"YOUR-INBOUND-TAG"'
   fi
   {
-    if [[ "$DIRECTION" == direct ]]; then
+    if uses_outbound; then
       echo "=== 1) Add this object to \"outbounds\" ==="
       tunnel_outbound_json
     else
@@ -980,8 +1278,15 @@ print_panel_snippet() {
     fi
     echo
     echo "=== 2) Add this rule at the END of \"routing\".\"rules\" (list your user inbounds' tags) ==="
-    echo "{ \"type\": \"field\", \"ruleTag\": \"corex\", \"inboundTag\": [$tags], \"outboundTag\": \"$(tunnel_target)\" }"
-    if [[ "$DIRECTION" == reverse ]]; then
+    if [[ "$LINK" == ikev2 ]]; then
+      echo "{ \"type\": \"field\", \"ruleTag\": \"corex\", \"inboundTag\": [$tags, \"corex-dns\"], \"outboundTag\": \"$(tunnel_target)\" }"
+      echo
+      echo "=== 3) Set \"dns\" to this (so names are resolved abroad, not by Iran's DNS) ==="
+      ike_dns_json; echo
+    else
+      echo "{ \"type\": \"field\", \"ruleTag\": \"corex\", \"inboundTag\": [$tags], \"outboundTag\": \"$(tunnel_target)\" }"
+    fi
+    if [[ "$LINK" == xray && "$DIRECTION" == reverse ]]; then
       case "$PANEL" in
         marzban)
           echo; echo "=== 3) Keep the tunnel out of user management: add this line to ${PANEL_ENV:-/opt/marzban/.env} ==="
@@ -1004,7 +1309,7 @@ print_panel_snippet() {
 
 print_panel_notes() {
   echo
-  if [[ "$DIRECTION" == reverse ]]; then
+  if [[ "$LINK" == xray && "$DIRECTION" == reverse ]]; then
     case "$PANEL" in
       marzban)    printf '  %sThe tunnel inbound is hidden from users (XRAY_EXCLUDE_INBOUND_TAGS).%s\n' "$D" "$N" ;;
       marzneshin) printf '  %sIn Marzneshin, do %snot%s%s add the corex-in inbound to any service.%s\n' "$D" "$N$BOLD" "$N" "$D" "$N" ;;
@@ -1030,8 +1335,14 @@ cmd_kharej() {
   [[ -n "$TOKEN" ]] || die "missing token — copy it from the Iran server's output"
   [[ "$TOKEN" == cx1:* ]] || die "that doesn't look like an corex token (it starts with cx1:)"
   local raw; raw="$(printf '%s' "${TOKEN#cx1:}" | base64 -d 2>/dev/null)" || die "token is damaged — copy the whole line again"
-  IRAN_IP=""; TUNNEL_ENC=""; TUNNEL_DEC=""
-  if [[ "$raw" == d\|* ]]; then
+  IRAN_IP=""; TUNNEL_ENC=""; TUNNEL_DEC=""; IKE_PSK=""
+  if [[ "$raw" == i\|* ]]; then
+    local d; LINK=ikev2
+    IFS='|' read -r _ d IRAN_IP KHAREJ_IP IKE_PSK <<<"$raw"
+    [[ "$d" == d ]] && DIRECTION=direct || DIRECTION=reverse
+    { is_ipv4 "$IRAN_IP" && [[ "$IKE_PSK" =~ ^[0-9a-f]{64}$ ]]; } || die "token is damaged — copy the whole line again"
+    cmd_kharej_ikev2; return
+  elif [[ "$raw" == d\|* ]]; then
     DIRECTION=direct
     IFS='|' read -r _ KHAREJ_IP TUNNEL_PORT TUNNEL_UUID TUNNEL_DEC <<<"$raw"
     { is_ipv4 "$KHAREJ_IP" && is_port "$TUNNEL_PORT" && [[ -n "$TUNNEL_UUID" && -n "$TUNNEL_DEC" ]]; } \
@@ -1103,15 +1414,55 @@ cmd_kharej() {
   fi
 }
 
+cmd_kharej_ikev2() {
+  title "Setting up the KHAREJ server ${D}(IKEv2 · $([[ "$DIRECTION" == direct ]] && echo "Iran connects here" || echo "→ Iran $IRAN_IP"))${N}"
+  warn "$IKE_PERSONAL_NOTE"
+  : >>"$LOG"
+  install_deps
+  install_strongswan
+  ROLE=kharej; MODE=""; TUNNEL_PORT=""
+  save_state ROLE MODE LINK DIRECTION IRAN_IP KHAREJ_IP IKE_PSK
+  ike_setup
+  [[ "$DIRECTION" == direct ]] && open_firewall_udp 500 4500
+  tune_network
+  install_self
+  dry && return 0
+  if [[ "$DIRECTION" == direct ]]; then
+    local me; me="$(detect_ip || true)"
+    if is_ipv4 "$me" && [[ -n "$KHAREJ_IP" && "$me" != "$KHAREJ_IP" ]]; then
+      warn "this server's IP looks like $me, but the token says $KHAREJ_IP — check the IP you gave the Iran server"
+    fi
+  fi
+  echo; hr
+  if ike_wait 45; then
+    printf '  %s %sTunnel is UP%s  %sIKEv2 · Iran %s%s\n' "$TICK" "$BOLD$G" "$N" "$D" "$IRAN_IP" "$N"
+    hr
+    printf '\n  %sAll done here. Your users connect to the Iran server.%s\n\n' "$W" "$N"
+  else
+    printf '  %s %sTunnel is not connected yet%s\n' "$CROSS" "$BOLD$Y" "$N"; hr
+    if [[ "$DIRECTION" == direct ]]; then
+      printf '\n  UDP %s500%s and %s4500%s must be open on this server (datacenter firewall too).\n' "$Y" "$N" "$Y" "$N"
+      printf '  The Iran server keeps retrying. Check with %s%s status%s on either server.\n\n' "$C" "$(self_cmd)" "$N"
+    else
+      printf '\n  UDP %s500%s and %s4500%s must be open on the Iran server, and the route must allow IPsec.\n' "$Y" "$N" "$Y" "$N"
+      printf '  This server keeps retrying. Check with %s%s status%s.\n\n' "$C" "$(self_cmd)" "$N"
+    fi
+  fi
+}
+
 cmd_status() {
   load_state
-  title "CoreX Tunnel status ${D}· ${ROLE}${MODE:+ · $MODE} · ${DIRECTION}${N}"
+  LINK="${LINK:-xray}"
+  title "CoreX Tunnel status ${D}· ${ROLE}${MODE:+ · $MODE} · ${DIRECTION}$([[ "$LINK" == ikev2 ]] && echo " · IKEv2")${N}"
   dry && return 0
+  if [[ "$ROLE" == kharej && "$LINK" == ikev2 ]]; then ike_status; echo; return 0; fi
   if [[ "${MODE:-}" == panel ]]; then info "Xray is managed by your panel ${D}($(panel_name "${PANEL:-xui}"))${N}"
   elif systemctl is-active --quiet xray 2>/dev/null; then ok "Xray service running"
   else printf '  %s Xray service is NOT running  %s(journalctl -u xray -n 30)%s\n' "$CROSS" "$D" "$N"; fi
 
-  if [[ "$ROLE" == iran && "$DIRECTION" == direct ]]; then
+  if [[ "$ROLE" == iran && "$LINK" == ikev2 ]]; then
+    ike_status
+  elif [[ "$ROLE" == iran && "$DIRECTION" == direct ]]; then
     if timeout 5 bash -c "exec 3<>/dev/tcp/$KHAREJ_IP/$TUNNEL_PORT" 2>/dev/null; then
       ok "Kharej $KHAREJ_IP:$TUNNEL_PORT is reachable"
     else
@@ -1167,11 +1518,16 @@ cmd_uninstall() {
   need_root
   load_state
   title "Removing CoreX Tunnel"
-  if [[ "${MODE:-}" == panel ]]; then
+  LINK="${LINK:-xray}"
+  [[ "$LINK" == ikev2 ]] && ike_remove
+  if [[ "$ROLE" == kharej && "$LINK" == ikev2 ]]; then
+    :   # no Xray on this side
+  elif [[ "${MODE:-}" == panel ]]; then
     if [[ "${PANEL_AUTO:-0}" -eq 1 ]]; then
       if ! dry; then panel_locate >/dev/null; panel_remove; fi
     else
-      if [[ "$DIRECTION" == direct ]]; then warn "remove the 'corex-out' outbound and the 'corex' rule from your panel"
+      if [[ "$LINK" == ikev2 ]]; then warn "remove the 'corex-out' outbound, the 'corex' rule and the 'corex-dns' DNS tag from your panel"
+      elif [[ "$DIRECTION" == direct ]]; then warn "remove the 'corex-out' outbound and the 'corex' rule from your panel"
       else warn "remove the 'corex-in' inbound and the 'corex' rule from your panel"; fi
       [[ "${PANEL:-}" == marzban && "$DIRECTION" == reverse ]] && warn "and 'corex-in' from XRAY_EXCLUDE_INBOUND_TAGS in Marzban's .env"
     fi
@@ -1216,7 +1572,7 @@ menu() {
     local state="not set up" choice=""
     if [[ -f "$STATE_FILE" ]]; then
       # shellcheck disable=SC1090
-      state="$(source "$STATE_FILE"; echo "${ROLE}${MODE:+ · $MODE}")"
+      state="$(source "$STATE_FILE"; echo "${ROLE}${MODE:+ · $MODE}${LINK:+ · $LINK}")"
     fi
     printf '    %sThis server:%s %s\n\n' "$D" "$N" "$state"
     printf '    %s1)%s Set up %sIRAN%s server    %s(entry · run this first)%s\n' "$C" "$N" "$BOLD" "$N" "$D" "$N"
@@ -1248,8 +1604,13 @@ wizard_iran() {
   echo
   printf '    %s1)%s Reverse  %s(recommended · Kharej connects to Iran)%s\n' "$C" "$N" "$D" "$N"
   printf '    %s2)%s Direct   %s(Iran connects to Kharej · only if your route allows it)%s\n\n' "$C" "$N" "$D" "$N"
-  local d
+  local d l
   ask d "Tunnel" "1"
+  echo
+  printf '    %s1)%s Xray   %s(recommended · hard to detect)%s\n' "$C" "$N" "$D" "$N"
+  printf '    %s2)%s IKEv2  %s(kernel IPsec · fast · easy to detect · personal use only)%s\n\n' "$C" "$N" "$D" "$N"
+  ask l "Tunnel type" "1"
+  [[ "$l" == 2 ]] && LINK=ikev2
   if [[ "$d" == 2 ]]; then
     DIRECTION=direct
     local t
@@ -1258,7 +1619,9 @@ wizard_iran() {
   fi
   ask adv "Use recommended settings?" "Y/n"
   if [[ "$adv" =~ ^[Nn] ]]; then
-    if [[ "$DIRECTION" == direct ]]; then
+    if [[ "$LINK" == ikev2 ]]; then
+      :   # IKEv2 always uses UDP 500 / 4500
+    elif [[ "$DIRECTION" == direct ]]; then
       ask TUNNEL_PORT "Tunnel port (opened on Kharej)" "$TUNNEL_PORT"
     else
       ask TUNNEL_PORT "Tunnel port (Kharej connects here)" "$TUNNEL_PORT"

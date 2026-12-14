@@ -1,6 +1,6 @@
 # CoreX Tunnel
 
-CoreX Tunnel is a bash script that sets up an Xray VLESS tunnel between a server in Iran and a server abroad ("Kharej"). The default is a reverse tunnel. A direct tunnel is also available (see [Direct mode](#direct-mode)).
+CoreX Tunnel is a bash script that sets up an Xray VLESS tunnel between a server in Iran and a server abroad ("Kharej"). The default is a reverse tunnel. A direct tunnel is also available (see [Direct mode](#direct-mode)), and so is an IKEv2/IPsec tunnel for personal use (see [IKEv2 tunnel](#ikev2-tunnel)).
 
 On many Iranian networks, a connection that starts in Iran and goes to a foreign IP gets cut or throttled after the handshake, upload especially. A connection that starts abroad and comes into Iran usually doesn't. So here the Kharej server dials into the Iran server and keeps that connection open. User traffic that reaches the Iran server goes back through it and exits abroad.
 
@@ -74,6 +74,34 @@ Differences from reverse mode:
 
 To test the route, run the iperf3 check below with the roles swapped: server on Kharej, client on Iran.
 
+## IKEv2 tunnel
+
+> **For personal use only.** IKE and ESP packets are easy for filtering systems to recognize and can't be disguised. Don't use this mode for a service with many users.
+
+In this mode the link between the two servers is an IKEv2/IPsec tunnel run by strongSwan in the Linux kernel instead of Xray. It is fast and uses little CPU. Users still connect to Xray on the Iran server as before; only the link to Kharej changes. The Kharej server doesn't need Xray at all.
+
+It works in both directions:
+
+```bash
+# reverse: Kharej connects to Iran (or pick "IKEv2" at the "Tunnel type" prompt in the menu)
+corex iran --ikev2
+# direct: Iran connects to Kharej
+corex iran --ikev2 --direct --kharej-ip <KHAREJ-IP>
+# Kharej, in both cases
+corex kharej --token 'cx1:...'
+```
+
+How it works:
+
+- Both servers get a `corex0` interface. Iran's Xray sends user traffic from `10.88.0.1`, a routing rule puts it into `corex0`, and the kernel encrypts it to Kharej. Kharej NATs it out to the internet.
+- Xray on Iran resolves domain names with 1.1.1.1 and 8.8.8.8 through the tunnel, so Iran's DNS is never used.
+- UDP `500` and `4500` must be open on the server that receives the connection: Iran in reverse mode, Kharej in direct mode. ESP always goes inside UDP 4500.
+- The server that connects checks the tunnel every 20 seconds and reconnects if it is down. You can set up the two servers in either order.
+- If the server already runs strongSwan, the tunnel goes in its own file, `corex.conf`, next to your existing config. Uninstall removes only that file; strongSwan stays installed.
+- With a panel, the script prints the outbound, routing rule and `dns` block to paste. It doesn't edit the panel by itself in this mode.
+
+Before using it, test that IPsec passes on your route. If `corex status` shows the tunnel down while UDP 500/4500 is open, the route is blocking it; use the Xray tunnel instead.
+
 ## With a panel
 
 If the Iran server runs a panel, pick `1` and then Panel mode. The script detects the panel itself. After that, traffic from all user inbounds goes through the tunnel, and you keep managing users in the panel as before.
@@ -99,6 +127,7 @@ corex iran                          # standalone
 corex iran --mode panel             # use the panel on this server
 corex iran --transport xhttp --user-port 443
 corex iran --direct --kharej-ip 1.2.3.4   # Iran connects to Kharej
+corex iran --ikev2                  # IKEv2 tunnel instead of Xray (personal use)
 corex kharej --token 'cx1:...'
 corex status                        # on Iran, also sends a test request through the tunnel
 corex token | link                  # print the Kharej command / client link again
@@ -110,6 +139,7 @@ corex uninstall [--purge]           # --purge also removes Xray
 |---|---|
 | `--panel marzban\|marzneshin\|pasarguard\|xui` | pick the panel instead of auto-detecting it |
 | `--direct --kharej-ip IP` | direct tunnel, Iran connects to Kharej |
+| `--ikev2` | IKEv2/IPsec tunnel between the servers instead of Xray (personal use) |
 | `--tunnel-port`, `--user-port` | default `8443` and `2083` |
 | `--transport ws\|xhttp\|tcp` | user transport, default `ws` |
 | `--public-ip` | Iran IP put in the token, detected by default |
@@ -121,6 +151,7 @@ corex uninstall [--purge]           # --purge also removes Xray
 
 - **`status` says Kharej is not connected:** the tunnel port has to be open on the Iran server, including in the datacenter's firewall. On the Kharej server, check `journalctl -u xray -n 50`.
 - **Direct mode, `Cannot reach Kharej`:** the port has to be open on the Kharej server. If it is and the test still fails, the route from Iran is being filtered. Use reverse mode.
+- **IKEv2 tunnel is down:** UDP 500 and 4500 have to be open on the server that receives the connection, including in the datacenter's firewall. Check `journalctl -u strongswan -n 50` on both servers. If you see no packets arriving at all, the route is blocking IPsec.
 - **`generated Xray config is invalid`:** the Xray on that server is too old.
 - **The client app won't connect:** update it (it needs VLESS encryption support), or try `--transport tcp`.
 - **`blocked by a finalrule` in the Kharej log:** the config was edited by hand. The `freedom` outbound needs `{"action":"allow"}` in `finalRules`.
