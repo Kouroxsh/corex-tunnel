@@ -1,29 +1,29 @@
 #!/usr/bin/env bash
-# rtunnel — Xray VLESS reverse tunnel (Iran entry <- Kharej exit)
+# CoreX Tunnel — Xray VLESS reverse tunnel (Iran entry <- Kharej exit)
 #
 # The Kharej (foreign) server dials INTO the Iran server and keeps the
 # connection open. User traffic that reaches the Iran server is sent back
 # through that connection and leaves from the Kharej server.
 #
 # Easiest:  bash <(curl -Ls <RAW_URL>)          -> interactive menu
-# Scripted: rtunnel iran | kharej --token T | status | token | link | uninstall
+# Scripted: corex iran | kharej --token T | status | token | link | uninstall
 #
 # License: MIT
 
 set -Eeuo pipefail
 
-VERSION="1.2.0"
+VERSION="1.3.0"
 # Set this to your repo's raw URL after publishing, so printed commands are one-liners.
-RAW_URL="https://raw.githubusercontent.com/kouroxsh/xray-reverse-tunnel/main/rtunnel.sh"
+RAW_URL="https://raw.githubusercontent.com/kouroxsh/corex-tunnel/main/corex.sh"
 
-STATE_DIR="/etc/rtunnel"
+STATE_DIR="/etc/corex"
 XRAY_CONFIG="/usr/local/etc/xray/config.json"
-SYSCTL_FILE="/etc/sysctl.d/99-rtunnel.conf"
-SELF_BIN="/usr/local/bin/rtunnel"
+SYSCTL_FILE="/etc/sysctl.d/99-corex.conf"
+SELF_BIN="/usr/local/bin/corex"
 XRAY_INSTALLER="https://github.com/XTLS/Xray-install/raw/main/install-release.sh"
 TEST_SOCKS_PORT=10808
 PLACEHOLDER="<YOUR""-USER>"   # split so a search-and-replace of the URL leaves it alone
-LOG="/tmp/rtunnel.log"
+LOG="/tmp/corex.log"
 
 # ---------- defaults (overridable by flags) ----------
 TUNNEL_PORT=8443;  TUNNEL_PORT_SET=0
@@ -63,12 +63,12 @@ banner() {
   printf '%s' "$C"
   cat <<'EOF'
 
-    ┏━┓╺┳╸╻ ╻┏┓╻┏┓╻┏━╸╻
-    ┣┳┛ ┃ ┃ ┃┃┗┫┃┗┫┣╸ ┃
-    ╹┗╸ ╹ ┗━┛╹ ╹╹ ╹┗━╸┗━╸
+    ┏━╸┏━┓┏━┓┏━╸╻ ╻
+    ┃  ┃ ┃┣┳┛┣╸ ┏╋┛
+    ┗━╸┗━┛╹┗╸┗━╸╹ ╹
 EOF
   printf '%s' "$N"
-  printf '    %sXray reverse tunnel%s %s·%s %sIran ⇠ Kharej%s %s· v%s%s\n' \
+  printf '    %sCoreX Tunnel%s %s·%s %sIran ⇠ Kharej%s %s· v%s%s\n' \
     "$BOLD" "$N" "$D" "$N" "$M" "$N" "$D" "$VERSION" "$N"
   hr
 }
@@ -98,7 +98,7 @@ run_step() {
 usage() {
   cat <<EOF
 
-  ${BOLD}rtunnel $VERSION${N} — Xray reverse tunnel (Iran entry ⇠ Kharej exit)
+  ${BOLD}CoreX Tunnel $VERSION${N} — Xray reverse tunnel (Iran entry ⇠ Kharej exit)
 
   ${BOLD}Easiest:${N} run with no arguments for the interactive menu.
 
@@ -109,7 +109,7 @@ usage() {
     token                print the Kharej command again   (Iran)
     link                 print the client link + QR again (Iran, standalone)
     panel-sync           route new panel inbounds through the tunnel too
-    uninstall [--purge]  remove rtunnel (--purge also removes Xray)
+    uninstall [--purge]  remove CoreX Tunnel (--purge also removes Xray)
 
   ${BOLD}Options for iran${N}
     --mode standalone|panel   panel = use the Xray of your panel
@@ -143,7 +143,7 @@ while [[ $# -gt 0 ]]; do
     --dry-run)     DRY_RUN_DIR="${2:?}"; shift 2 ;;
     --purge)       PURGE=1; shift ;;
     -h|--help)     usage; exit 0 ;;
-    *) die "unknown option: $1 (see: rtunnel help)" ;;
+    *) die "unknown option: $1 (see: corex help)" ;;
   esac
 done
 
@@ -153,22 +153,22 @@ if [[ -n "$DRY_RUN_DIR" ]]; then
   XRAY_CONFIG="$DRY_RUN_DIR/config.json"
   LOG="$DRY_RUN_DIR/install.log"
 else
-  LOG="/var/log/rtunnel.log"
-  [[ $EUID -eq 0 ]] || LOG="/tmp/rtunnel.log"
+  LOG="/var/log/corex.log"
+  [[ $EUID -eq 0 ]] || LOG="/tmp/corex.log"
 fi
-STATE_FILE="$STATE_DIR/rtunnel.env"
+STATE_FILE="$STATE_DIR/corex.env"
 dry() { [[ -n "$DRY_RUN_DIR" ]]; }
 
 # how to call this script again (shown in hints)
 self_cmd() {
-  if [[ -x "$SELF_BIN" ]] && ! dry; then echo "rtunnel"
+  if [[ -x "$SELF_BIN" ]] && ! dry; then echo "corex"
   elif [[ "$RAW_URL" != *"$PLACEHOLDER"* ]]; then echo "bash <(curl -Ls $RAW_URL)"
-  else echo "bash rtunnel.sh"; fi
+  else echo "bash corex.sh"; fi
 }
 # command for the Kharej server: it does not have the script yet
 remote_cmd() {
   if [[ "$RAW_URL" != *"$PLACEHOLDER"* ]]; then echo "bash <(curl -Ls $RAW_URL)"
-  else echo "bash rtunnel.sh"; fi
+  else echo "bash corex.sh"; fi
 }
 
 # ---------- validation ----------
@@ -264,7 +264,7 @@ install_xray() {
 apply_sysctl() {
   modprobe tcp_bbr 2>/dev/null || true
   cat > "$SYSCTL_FILE" <<'EOF'
-# written by rtunnel
+# written by corex
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.core.rmem_max = 16777216
@@ -506,8 +506,8 @@ marzban_exclude() {  # add | del
   [[ -n "$f" && -f "$f" ]] || return 1
   cur="$(sed -nE 's/^[[:space:]]*XRAY_EXCLUDE_INBOUND_TAGS[[:space:]]*=[[:space:]]*"?([^"]*)"?.*/\1/p' "$f" | tail -1)"
   new=""
-  for w in $cur; do [[ "$w" == rtunnel-in ]] || new+="${new:+ }$w"; done
-  [[ "$1" == add ]] && new+="${new:+ }rtunnel-in"
+  for w in $cur; do [[ "$w" == corex-in ]] || new+="${new:+ }$w"; done
+  [[ "$1" == add ]] && new+="${new:+ }corex-in"
   [[ "$new" == "$cur" ]] && return 0
   sed -i '/^[[:space:]]*XRAY_EXCLUDE_INBOUND_TAGS[[:space:]]*=/d' "$f"
   [[ -z "$(tail -c1 "$f")" ]] || echo >>"$f"
@@ -517,16 +517,16 @@ marzban_exclude() {  # add | del
 
 # add (or remove) the tunnel inbound and the routing rule in the panel's Xray config
 panel_rewrite() {  # add | del
-  local cfg="$PANEL_CFG" tmp="${PANEL_CFG%/*}/.rtunnel-new.json" tmp_in="${PANEL_CFG_IN%/*}/.rtunnel-new.json"
+  local cfg="$PANEL_CFG" tmp="${PANEL_CFG%/*}/.corex-new.json" tmp_in="${PANEL_CFG_IN%/*}/.corex-new.json"
   command -v jq >/dev/null || run_step "Installing jq" pkg_install jq
   jq -e '.inbounds' "$cfg" >/dev/null 2>&1 || { warn "could not read $cfg as plain JSON"; return 1; }
   if [[ "$1" == add ]]; then
     jq --argjson ib "$(tunnel_inbound_json)" '
-      .inbounds = ([.inbounds[]? | select(.tag != "rtunnel-in")] + [$ib])
+      .inbounds = ([.inbounds[]? | select(.tag != "corex-in")] + [$ib])
       | .routing = (.routing // {})
-      | .routing.rules = [.routing.rules[]? | select(.ruleTag != "rtunnel")]
-      | .routing.rules += [{ "type": "field", "ruleTag": "rtunnel", "outboundTag": "r-out",
-          "inboundTag": [ .inbounds[] | .tag // empty | select(. != "rtunnel-in" and (test("^api"; "i") | not)) ] }]
+      | .routing.rules = [.routing.rules[]? | select(.ruleTag != "corex")]
+      | .routing.rules += [{ "type": "field", "ruleTag": "corex", "outboundTag": "r-out",
+          "inboundTag": [ .inbounds[] | .tag // empty | select(. != "corex-in" and (test("^api"; "i") | not)) ] }]
     ' "$cfg" >"$tmp" || { rm -f "$tmp"; return 1; }
     [[ "$(jq '.routing.rules[-1].inboundTag | length' "$tmp")" -gt 0 ]] \
       || { rm -f "$tmp"; warn "the panel has no inbounds yet — add one in the panel first"; return 1; }
@@ -535,8 +535,8 @@ panel_rewrite() {  # add | del
       rm -f "$tmp"; warn "the panel's Xray rejected the new config (log: $LOG)"; return 1
     fi
   else
-    jq '.inbounds = [.inbounds[]? | select(.tag != "rtunnel-in")]
-        | if .routing.rules then .routing.rules = [.routing.rules[] | select(.ruleTag != "rtunnel")] else . end
+    jq '.inbounds = [.inbounds[]? | select(.tag != "corex-in")]
+        | if .routing.rules then .routing.rules = [.routing.rules[] | select(.ruleTag != "corex")] else . end
        ' "$cfg" >"$tmp" || { rm -f "$tmp"; return 1; }
   fi
   if dry; then mv "$tmp" "$STATE_DIR/panel-config.json"; ok "dry-run: wrote $STATE_DIR/panel-config.json"; return 0; fi
@@ -577,7 +577,7 @@ panel_apply() {
   panel_rewrite add || return 1
   dry && return 0
   if [[ "$PANEL" == marzban ]]; then
-    marzban_exclude add || warn "could not edit $PANEL_ENV — add  XRAY_EXCLUDE_INBOUND_TAGS = \"rtunnel-in\"  there yourself"
+    marzban_exclude add || warn "could not edit $PANEL_ENV — add  XRAY_EXCLUDE_INBOUND_TAGS = \"corex-in\"  there yourself"
   fi
   if ! panel_use_core; then
     cat "$snap" >"$PANEL_CFG"; [[ -f "$env_snap" ]] && cat "$env_snap" >"$PANEL_ENV"
@@ -607,7 +607,7 @@ panel_remove() {
     run_step "Restarting $(panel_name "$PANEL")" panel_restart || true
     ok "Removed the tunnel from $(panel_name "$PANEL")"
   else
-    warn "remove the 'rtunnel-in' inbound and the 'r-out' rule from your panel yourself"
+    warn "remove the 'corex-in' inbound and the 'r-out' rule from your panel yourself"
   fi
 }
 
@@ -632,13 +632,13 @@ save_state() {
   mkdir -p "$STATE_DIR"; chmod 700 "$STATE_DIR"
   local tmp k; tmp="$(mktemp)"
   {
-    echo "# rtunnel state — contains secrets, keep private"
+    echo "# CoreX Tunnel state — contains secrets, keep private"
     for k in "$@"; do printf '%s=%q\n' "$k" "${!k}"; done
   } > "$tmp"
   install -m 600 "$tmp" "$STATE_FILE"; rm -f "$tmp"
 }
 load_state() {
-  [[ -f "$STATE_FILE" ]] || die "rtunnel is not set up on this server yet"
+  [[ -f "$STATE_FILE" ]] || die "CoreX Tunnel is not set up on this server yet"
   # shellcheck disable=SC1090
   source "$STATE_FILE"
 }
@@ -652,18 +652,18 @@ detect_ip() {
   ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}'
 }
 
-make_token() { printf 'rt1:%s' "$(printf '%s|%s|%s|%s' "$PUBLIC_IP" "$TUNNEL_PORT" "$TUNNEL_UUID" "$TUNNEL_ENC" | base64 -w0)"; }
+make_token() { printf 'cx1:%s' "$(printf '%s|%s|%s|%s' "$PUBLIC_IP" "$TUNNEL_PORT" "$TUNNEL_UUID" "$TUNNEL_ENC" | base64 -w0)"; }
 
 # ---------- JSON builders ----------
 tunnel_inbound_json() {
   cat <<EOF
 {
-  "tag": "rtunnel-in",
+  "tag": "corex-in",
   "listen": "0.0.0.0",
   "port": $TUNNEL_PORT,
   "protocol": "vless",
   "settings": {
-    "clients": [ { "id": "$TUNNEL_UUID", "email": "rtunnel-bridge", "reverse": { "tag": "r-out" } } ],
+    "clients": [ { "id": "$TUNNEL_UUID", "email": "corex-bridge", "reverse": { "tag": "r-out" } } ],
     "decryption": "$TUNNEL_DEC"
   },
   "streamSettings": { "network": "raw", "sockopt": { "tcpKeepAliveIdle": 60, "tcpKeepAliveInterval": 20 } }
@@ -737,7 +737,7 @@ write_kharej_config() {
       "streamSettings": { "sockopt": { "domainStrategy": "UseIPv4" } }
     },
     {
-      "tag": "rtunnel-out",
+      "tag": "corex-out",
       "protocol": "vless",
       "settings": {
         "address": "$IRAN_IP",
@@ -767,7 +767,7 @@ client_link() {
     xhttp) q+="&type=xhttp&path=$(printf '%s' "$USER_PATH" | sed 's#/#%2F#g')&mode=auto" ;;
     tcp)   q+="&type=tcp" ;;
   esac
-  printf 'vless://%s@%s:%s?%s#rtunnel' "$USER_UUID" "$PUBLIC_IP" "$USER_PORT" "$q"
+  printf 'vless://%s@%s:%s?%s#CoreX' "$USER_UUID" "$PUBLIC_IP" "$USER_PORT" "$q"
 }
 
 show_qr() {
@@ -869,7 +869,7 @@ print_panel_snippet() {
     *)          where="x-ui → Xray Configs → Advanced Template" ;;
   esac
   if [[ -n "$PANEL_CFG" ]] && command -v jq >/dev/null; then
-    tags="$(jq -c '[.inbounds[]? | .tag // empty | select(. != "rtunnel-in" and (test("^api";"i")|not))] | .[]' "$PANEL_CFG" 2>/dev/null | paste -sd, - | sed 's/,/, /g')"
+    tags="$(jq -c '[.inbounds[]? | .tag // empty | select(. != "corex-in" and (test("^api";"i")|not))] | .[]' "$PANEL_CFG" 2>/dev/null | paste -sd, - | sed 's/,/, /g')"
     [[ -n "$tags" ]] || tags='"YOUR-INBOUND-TAG"'
   fi
   {
@@ -877,18 +877,18 @@ print_panel_snippet() {
     tunnel_inbound_json
     echo
     echo "=== 2) Add this rule at the END of \"routing\".\"rules\" (list your user inbounds' tags) ==="
-    echo "{ \"type\": \"field\", \"ruleTag\": \"rtunnel\", \"inboundTag\": [$tags], \"outboundTag\": \"r-out\" }"
+    echo "{ \"type\": \"field\", \"ruleTag\": \"corex\", \"inboundTag\": [$tags], \"outboundTag\": \"r-out\" }"
     case "$PANEL" in
       marzban)
         echo; echo "=== 3) Keep the tunnel out of user management: add this line to ${PANEL_ENV:-/opt/marzban/.env} ==="
-        echo 'XRAY_EXCLUDE_INBOUND_TAGS = "rtunnel-in"'
+        echo 'XRAY_EXCLUDE_INBOUND_TAGS = "corex-in"'
         echo "    then run:  marzban restart" ;;
       pasarguard)
-        echo; echo "=== 3) In the same core, put  rtunnel-in  in \"Exclude inbound tags\" ==="
+        echo; echo "=== 3) In the same core, put  corex-in  in \"Exclude inbound tags\" ==="
         echo "    The tunnel port opens on the node server. If the node is another server,"
         echo "    run this script there instead, or pass --public-ip NODE-IP." ;;
       marzneshin)
-        echo; echo "=== 3) Do not add the 'rtunnel-in' inbound to any service ===" ;;
+        echo; echo "=== 3) Do not add the 'corex-in' inbound to any service ===" ;;
     esac
   } > "$f"
   chmod 600 "$f"
@@ -904,7 +904,7 @@ print_panel_notes() {
       printf '  New inbound later? Run %s%s panel-sync%s%s so it uses the tunnel too.\n' "$N$C" "$(self_cmd)" "$N" "$D"
       printf '  Marzban nodes get the same config: users on a node need their own tunnel.%s\n' "$N" ;;
     marzneshin)
-      printf '\n  %sIn Marzneshin, do %snot%s%s add the rtunnel-in inbound to any service.\n' "$D" "$N$BOLD" "$N" "$D"
+      printf '\n  %sIn Marzneshin, do %snot%s%s add the corex-in inbound to any service.\n' "$D" "$N$BOLD" "$N" "$D"
       printf '  New inbound later? Run %s%s panel-sync%s%s so it uses the tunnel too.%s\n' "$N$C" "$(self_cmd)" "$N" "$D" "$N" ;;
   esac
 }
@@ -923,8 +923,8 @@ cmd_kharej() {
   if [[ -f "$STATE_FILE" ]]; then die "already set up. Use '$(self_cmd) status', or uninstall first to start over."; fi
   TOKEN="$(printf '%s' "$TOKEN" | tr -d "[:space:]'\"")"
   [[ -n "$TOKEN" ]] || die "missing token — copy it from the Iran server's output"
-  [[ "$TOKEN" == rt1:* ]] || die "that doesn't look like an rtunnel token (it starts with rt1:)"
-  local raw; raw="$(printf '%s' "${TOKEN#rt1:}" | base64 -d 2>/dev/null)" || die "token is damaged — copy the whole line again"
+  [[ "$TOKEN" == cx1:* ]] || die "that doesn't look like an corex token (it starts with cx1:)"
+  local raw; raw="$(printf '%s' "${TOKEN#cx1:}" | base64 -d 2>/dev/null)" || die "token is damaged — copy the whole line again"
   IFS='|' read -r IRAN_IP TUNNEL_PORT TUNNEL_UUID TUNNEL_ENC <<<"$raw"
   if ! { is_ipv4 "$IRAN_IP" && is_port "$TUNNEL_PORT" && [[ -n "$TUNNEL_UUID" && -n "$TUNNEL_ENC" ]]; }; then
     die "token is damaged — copy the whole line again"
@@ -963,7 +963,7 @@ cmd_kharej() {
 
 cmd_status() {
   load_state
-  title "rtunnel status ${D}· ${ROLE}${MODE:+ · $MODE}${N}"
+  title "CoreX Tunnel status ${D}· ${ROLE}${MODE:+ · $MODE}${N}"
   dry && return 0
   if [[ "${MODE:-}" == panel ]]; then info "Xray is managed by your panel ${D}($(panel_name "${PANEL:-xui}"))${N}"
   elif systemctl is-active --quiet xray 2>/dev/null; then ok "Xray service running"
@@ -1009,13 +1009,13 @@ cmd_link() {
 cmd_uninstall() {
   need_root
   load_state
-  title "Removing rtunnel"
+  title "Removing CoreX Tunnel"
   if [[ "${MODE:-}" == panel ]]; then
     if [[ "${PANEL_AUTO:-0}" -eq 1 ]]; then
       if ! dry; then panel_locate >/dev/null; panel_remove; fi
     else
-      warn "remove the 'rtunnel-in' inbound and the 'rtunnel' rule from your panel"
-      [[ "${PANEL:-}" == marzban ]] && warn "and 'rtunnel-in' from XRAY_EXCLUDE_INBOUND_TAGS in Marzban's .env"
+      warn "remove the 'corex-in' inbound and the 'corex' rule from your panel"
+      [[ "${PANEL:-}" == marzban ]] && warn "and 'corex-in' from XRAY_EXCLUDE_INBOUND_TAGS in Marzban's .env"
     fi
   elif ! dry; then
     if [[ $PURGE -eq 1 ]]; then
@@ -1037,7 +1037,7 @@ cmd_uninstall() {
   fi
   if ! dry; then rm -f "$SYSCTL_FILE" "$SELF_BIN"; fi
   rm -rf "$STATE_DIR"
-  ok "rtunnel removed"; echo
+  ok "CoreX Tunnel removed"; echo
 }
 
 # ---------- interactive menu ----------
@@ -1102,16 +1102,16 @@ wizard_iran() {
 wizard_kharej() {
   [[ -f "$STATE_FILE" ]] && { warn "this server is already set up — see Status, or Uninstall first"; pause; return; }
   title "KHAREJ server"
-  printf '    %sPaste the token printed on the Iran server (starts with rt1:)%s\n\n' "$D" "$N"
+  printf '    %sPaste the token printed on the Iran server (starts with cx1:)%s\n\n' "$D" "$N"
   ask TOKEN "Token" ""
   ( cmd_kharej ) || true
   pause
 }
 
 wizard_uninstall() {
-  [[ -f "$STATE_FILE" ]] || { warn "rtunnel is not set up on this server"; pause; return; }
+  [[ -f "$STATE_FILE" ]] || { warn "CoreX Tunnel is not set up on this server"; pause; return; }
   local yn p
-  ask yn "Remove rtunnel from this server?" "y/N"
+  ask yn "Remove CoreX Tunnel from this server?" "y/N"
   [[ "$yn" =~ ^[Yy]$ ]] || return
   ask p "Also remove Xray completely?" "y/N"
   [[ "$p" =~ ^[Yy]$ ]] && PURGE=1
