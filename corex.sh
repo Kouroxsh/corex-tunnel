@@ -12,7 +12,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.5.0"
+VERSION="1.5.1"
 # Set this to your repo's raw URL after publishing, so printed commands are one-liners.
 RAW_URL="https://raw.githubusercontent.com/kouroxsh/corex-tunnel/main/corex.sh"
 
@@ -55,7 +55,9 @@ info() { printf '  %s %s\n' "$ARROW" "$*"; }
 ok()   { printf '  %s %s\n' "$TICK" "$*"; }
 warn() { printf '  %s!%s %s\n' "$Y" "$N" "$*" >&2; }
 die()  { printf '\n  %s %s%s%s\n\n' "$CROSS" "$R" "$*" "$N" >&2; exit 1; }
-trap 'die "unexpected error at line $LINENO: $BASH_COMMAND (log: $LOG)"' ERR
+# a failure inside $(...) exits quietly; the caller's line reports it once
+ERR_TRAP='[[ $BASH_SUBSHELL -gt ${ERR_LEVEL:-0} ]] && exit 1; die "unexpected error at line $LINENO: $BASH_COMMAND (log: $LOG)"'
+trap "$ERR_TRAP" ERR
 
 hr()    { printf '  %s%s%s\n' "$D" "──────────────────────────────────────────────────────────" "$N"; }
 title() { echo; printf '  %s%s%s\n' "$BOLD$W" "$*" "$N"; hr; }
@@ -187,7 +189,10 @@ remote_cmd() {
 
 # ---------- validation ----------
 is_port() { [[ "$1" =~ ^[0-9]+$ ]] && (( $1 >= 1 && $1 <= 65535 )); }
-is_ipv4() { [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; }
+is_ipv4() {
+  [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  local o; for o in "${BASH_REMATCH[@]:1}"; do (( 10#$o <= 255 )) || return 1; done
+}
 validate_common() {
   is_port "$TUNNEL_PORT" || die "invalid tunnel port: $TUNNEL_PORT"
   is_port "$USER_PORT"   || die "invalid user port: $USER_PORT"
@@ -469,16 +474,20 @@ ike_net_script() {
 #!/bin/sh
 # written by corex — network side of the IKEv2 tunnel ($ROLE)
 IF=$IKE_IF; IFID=$IKE_IFID
-WAN=\$(ip -4 route show default | awk '{print \$5; exit}')
+wan() { ip -4 route show default | awk '{for(i=1;i<NF;i++) if(\$i=="dev"){print \$(i+1); exit}}'; }
 case "\$1" in
   check)   # reconnect if the tunnel is down (the other side may not have been ready)
     swanctl --list-sas --ike corex 2>/dev/null | grep -q INSTALLED || swanctl --initiate --child corex --timeout 20 >/dev/null 2>&1
     exit 0
     ;;
   up)
+    set -e
     modprobe xfrm_interface 2>/dev/null || true
+    # at boot the default route may come a little later than network-online
+    i=0; WAN=\$(wan); while [ -z "\$WAN" ] && [ \$i -lt 30 ]; do sleep 1; i=\$((i + 1)); WAN=\$(wan); done
     ip link del \$IF 2>/dev/null || true
-    ip link add \$IF type xfrm dev "\$WAN" if_id \$IFID
+    if [ -n "\$WAN" ]; then ip link add \$IF type xfrm dev "\$WAN" if_id \$IFID
+    else ip link add \$IF type xfrm if_id \$IFID; fi
     ip link set \$IF mtu 1400 up
     sysctl -qw net.ipv4.conf.\$IF.rp_filter=2
 EOF
@@ -580,7 +589,8 @@ ike_status() {
   sa="$(swanctl --list-sas --ike corex 2>/dev/null || true)"
   if grep -q INSTALLED <<<"$sa"; then
     peer="$(grep -oE "remote '[^']+' @ [0-9.]+" <<<"$sa" | head -1 | awk '{print $NF}')"
-    bytes="$(awk '/ in  /{i=$3} / out /{o=$3} END{printf "in %.1f MB · out %.1f MB", i/1048576, o/1048576}' <<<"$sa")"
+    bytes="$(awk '$1=="in"||$1=="out"{for(k=2;k<=NF;k++) if($k ~ /^bytes,?$/){t[$1]+=$(k-1); break}}
+      END{printf "in %.1f MB · out %.1f MB", t["in"]/1048576, t["out"]/1048576}' <<<"$sa")"
     ok "IKEv2 tunnel is up ${D}(peer $peer · $bytes)${N}"
   elif grep -q ESTABLISHED <<<"$sa"; then
     printf '  %s IKEv2 connected, but the tunnel is not installed yet\n' "$CROSS"
@@ -595,13 +605,13 @@ ike_status() {
 
 ike_remove() {
   dry && return 0
-  swanctl --terminate --ike corex --force >>"$LOG" 2>&1 || true
+  systemctl disable --now corex-ike-check.timer >/dev/null 2>&1 || true
   rm -f "$(swan_conf)"
+  swanctl --terminate --ike corex --force >>"$LOG" 2>&1 || true
   if systemctl is-active --quiet "$(swan_svc)"; then
     swanctl --load-conns >>"$LOG" 2>&1 || true
     swanctl --load-creds --clear >>"$LOG" 2>&1 || true
   fi
-  systemctl disable --now corex-ike-check.timer >/dev/null 2>&1 || true
   systemctl disable --now corex-ike-net >/dev/null 2>&1 || true
   rm -f "$IKE_NET_UNIT" "$IKE_NET_BIN" "$IKE_CHECK_UNIT.service" "$IKE_CHECK_UNIT.timer"
   systemctl daemon-reload
@@ -890,7 +900,7 @@ panel_remove() {
     run_step "Restarting $(panel_name "$PANEL")" panel_restart || true
     ok "Removed the tunnel from $(panel_name "$PANEL")"
   else
-    warn "remove the 'corex-in' inbound and the 'r-out' rule from your panel yourself"
+    warn "remove the 'corex-in' inbound / 'corex-out' outbound and the 'corex' rule from your panel yourself"
   fi
 }
 
@@ -1397,7 +1407,7 @@ cmd_kharej() {
 
   local i connected=0 frames=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
   for i in $(seq 1 100); do
-    if ss -Htn state established "( dport = :$TUNNEL_PORT )" 2>/dev/null | grep -q "$IRAN_IP"; then connected=1; break; fi
+    if ss -Htn state established "( dport = :$TUNNEL_PORT )" 2>/dev/null | awk '{print $NF}' | grep -qxF "$IRAN_IP:$TUNNEL_PORT"; then connected=1; break; fi
     [[ -t 1 ]] && printf '\r  %s%s%s Connecting to Iran %s:%s ...' "$C" "${frames[i % 10]}" "$N" "$IRAN_IP" "$TUNNEL_PORT"
     sleep 0.15
   done
@@ -1493,7 +1503,7 @@ cmd_status() {
       printf '  %s NOT listening on :%s\n' "$CROSS" "$TUNNEL_PORT"
     fi
   else
-    if ss -Htn state established "( dport = :$TUNNEL_PORT )" 2>/dev/null | grep -q "$IRAN_IP"; then
+    if ss -Htn state established "( dport = :$TUNNEL_PORT )" 2>/dev/null | awk '{print $NF}' | grep -qxF "$IRAN_IP:$TUNNEL_PORT"; then
       ok "Connected to Iran $IRAN_IP:$TUNNEL_PORT"
     else
       printf '  %s NOT connected to Iran %s:%s\n' "$CROSS" "$IRAN_IP" "$TUNNEL_PORT"
@@ -1563,6 +1573,17 @@ ask() {  # ask VAR "question" "default"
   IFS= read -r __ans </dev/tty || true
   printf -v "$1" '%s' "${__ans:-$3}"
 }
+# ( cmd ) || true would turn set -e off inside cmd; run it with errexit on instead
+run_sub() {
+  set +e; trap - ERR
+  ( set -e; ERR_LEVEL=$BASH_SUBSHELL; trap "$ERR_TRAP" ERR; "$@" )
+  set -e; trap "$ERR_TRAP" ERR
+  return 0
+}
+wizard_reset() {
+  MODE=standalone; DIRECTION=reverse; LINK=xray; KHAREJ_IP=""; TOKEN=""; PURGE=0
+  TUNNEL_PORT=8443; TUNNEL_PORT_SET=0; USER_PORT=2083; USER_PORT_SET=0; TRANSPORT=ws
+}
 pause() { printf '\n  %sPress Enter to return to the menu…%s' "$D" "$N" >/dev/tty; read -r _ </dev/tty || true; }
 
 menu() {
@@ -1582,11 +1603,12 @@ menu() {
     printf '    %s5)%s Uninstall\n' "$C" "$N"
     printf '    %s0)%s Exit\n\n' "$C" "$N"
     ask choice "Choose" "1"
+    wizard_reset
     case "$choice" in
       1) wizard_iran ;;
       2) wizard_kharej ;;
-      3) ( cmd_status ) || true; pause ;;
-      4) ( show_saved ) || true; pause ;;
+      3) run_sub cmd_status; pause ;;
+      4) run_sub show_saved; pause ;;
       5) wizard_uninstall ;;
       0|q|Q) echo; exit 0 ;;
     esac
@@ -1632,7 +1654,7 @@ wizard_iran() {
       ask TRANSPORT "Transport (ws / xhttp / tcp)" "$TRANSPORT"
     fi
   fi
-  ( cmd_iran ) || true
+  run_sub cmd_iran
   pause
 }
 
@@ -1641,7 +1663,7 @@ wizard_kharej() {
   title "KHAREJ server"
   printf '    %sPaste the token printed on the Iran server (starts with cx1:)%s\n\n' "$D" "$N"
   ask TOKEN "Token" ""
-  ( cmd_kharej ) || true
+  run_sub cmd_kharej
   pause
 }
 
@@ -1652,7 +1674,7 @@ wizard_uninstall() {
   [[ "$yn" =~ ^[Yy]$ ]] || return
   ask p "Also remove Xray completely?" "y/N"
   [[ "$p" =~ ^[Yy]$ ]] && PURGE=1
-  ( cmd_uninstall ) || true
+  run_sub cmd_uninstall
   pause
 }
 
