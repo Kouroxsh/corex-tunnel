@@ -12,24 +12,21 @@
 
 set -Eeuo pipefail
 
-VERSION="1.6.0"
+VERSION="2.0.0"
 # Set this to your repo's raw URL after publishing, so printed commands are one-liners.
 RAW_URL="https://raw.githubusercontent.com/kouroxsh/corex-tunnel/main/corex.sh"
 
 STATE_DIR="/etc/corex"
-XRAY_CONFIG="/usr/local/etc/xray/config.json"
+XRAY_CONFIG="/etc/corex/exit.json"
+EXIT_UNIT="/etc/systemd/system/corex-exit.service"
 SYSCTL_FILE="/etc/sysctl.d/99-corex.conf"
 SELF_BIN="/usr/local/bin/corex"
 XRAY_INSTALLER="https://github.com/XTLS/Xray-install/raw/main/install-release.sh"
-TEST_SOCKS_PORT=10808
 PLACEHOLDER="<YOUR""-USER>"   # split so a search-and-replace of the URL leaves it alone
 LOG="/tmp/corex.log"
 
 # ---------- defaults (overridable by flags) ----------
 TUNNEL_PORT=8443;  TUNNEL_PORT_SET=0
-USER_PORT=2083;    USER_PORT_SET=0
-TRANSPORT="ws"        # ws | xhttp | tcp
-MODE="standalone"     # standalone | panel
 DIRECTION="reverse"   # reverse: Kharej dials Iran | direct: Iran dials Kharej
 LINK="xray"           # xray: VLESS tunnel | ikev2: IPsec tunnel in the kernel (personal use)
 TUNNEL_TRANSPORT=xhttp; TUNNEL_PATH=""  # independent of user transport
@@ -37,10 +34,10 @@ KHAREJ_IP=""
 PANEL=""              # panel mode: auto | marzban | marzneshin | pasarguard | xui
 PUBLIC_IP=""
 TOKEN=""
-DO_TUNE=1
+DO_TUNE=0
 DRY_RUN_DIR=""
 XRAY_ZIP=""
-PURGE=0
+PANEL_DETACHED=0
 XRAY_BIN="${XRAY_BIN:-}"
 
 # ---------- look & feel ----------
@@ -111,25 +108,22 @@ usage() {
   ${BOLD}Commands${N}
     iran                 set up the Iran (entry) server, prints a token
     kharej --token T     set up the Kharej (exit) server with that token
-    status               show tunnel health (+ exit-IP test on Iran)
+    status               show transport state (not a user traffic test)
     token                print the Kharej command again   (Iran)
-    link                 print the client link + QR again (Iran, standalone)
-    panel-sync           route new panel inbounds through the tunnel too
-    uninstall [--purge]  remove CoreX Tunnel (--purge also removes Xray)
+    panel-snippet        print tunnel-only integration settings (Iran)
+    uninstall [--panel-detached]   remove CoreX-owned tunnel only
 
   ${BOLD}Options for iran${N}
-    --mode standalone|panel   panel = use the Xray of your panel
     --direct --kharej-ip IP   direct tunnel: Iran connects to Kharej (default: reverse)
     --ikev2                   IKEv2/IPsec tunnel instead of Xray (personal use, see below)
     --panel NAME              marzban | marzneshin | pasarguard | xui  (default: auto-detect)
     --tunnel-port N           tunnel port (on Iran; on Kharej if --direct) (default 8443)
-    --user-port N             port your users connect to            (default 2083)
     --tunnel-transport xhttp|grpc|mkcp   inter-server transport (default xhttp, mKCP uses UDP)
-    --transport ws|xhttp|tcp  user transport                        (default ws)
     --public-ip IP            Iran IP for the token (auto-detected)
 
   ${BOLD}Common${N}
-    --no-tune         skip BBR / TCP tuning
+    --tune            opt in to host-wide BBR / TCP tuning (off by default)
+    --no-tune         keep existing host networking settings
     --xray-zip FILE   install Xray from a local zip (GitHub blocked)
     --dry-run DIR     only write config + state into DIR, change nothing
 
@@ -147,20 +141,19 @@ CMD="${1:-menu}"; shift || true
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --tunnel-port) TUNNEL_PORT="${2:?}"; TUNNEL_PORT_SET=1; shift 2 ;;
-    --user-port)   USER_PORT="${2:?}"; USER_PORT_SET=1; shift 2 ;;
-    --transport)   TRANSPORT="${2:?}"; shift 2 ;;
     --tunnel-transport) TUNNEL_TRANSPORT="${2:?}"; shift 2 ;;
-    --mode)        MODE="${2:?}"; shift 2 ;;
-    --panel)       PANEL="${2:?}"; MODE=panel; shift 2 ;;
+    --mode)        [[ "${2:?}" == panel ]] || die "standalone mode removed; existing panel required"; shift 2 ;;
+    --panel)       PANEL="${2:?}"; shift 2 ;;
     --public-ip)   PUBLIC_IP="${2:?}"; shift 2 ;;
     --direct)      DIRECTION=direct; shift ;;
     --ikev2)       LINK=ikev2; shift ;;
     --kharej-ip)   KHAREJ_IP="${2:?}"; DIRECTION=direct; shift 2 ;;
     --token)       TOKEN="${2:?}"; shift 2 ;;
+    --tune)        DO_TUNE=1; shift ;;
     --no-tune)     DO_TUNE=0; shift ;;
     --xray-zip)    XRAY_ZIP="${2:?}"; shift 2 ;;
     --dry-run)     DRY_RUN_DIR="${2:?}"; shift 2 ;;
-    --purge)       PURGE=1; shift ;;
+    --panel-detached) PANEL_DETACHED=1; shift ;;
     -h|--help)     usage; exit 0 ;;
     *) die "unknown option: $1 (see: corex help)" ;;
   esac
@@ -169,7 +162,7 @@ done
 if [[ -n "$DRY_RUN_DIR" ]]; then
   mkdir -p "$DRY_RUN_DIR"
   STATE_DIR="$DRY_RUN_DIR"
-  XRAY_CONFIG="$DRY_RUN_DIR/config.json"
+  XRAY_CONFIG="$DRY_RUN_DIR/exit.json"
   LOG="$DRY_RUN_DIR/install.log"
 else
   LOG="/var/log/corex.log"
@@ -198,11 +191,7 @@ is_ipv4() {
 }
 validate_common() {
   is_port "$TUNNEL_PORT" || die "invalid tunnel port: $TUNNEL_PORT"
-  is_port "$USER_PORT"   || die "invalid user port: $USER_PORT"
-  [[ "$TUNNEL_PORT" != "$USER_PORT" ]] || die "tunnel port and user port must differ"
-  case "$TRANSPORT" in ws|xhttp|tcp) ;; *) die "invalid transport: $TRANSPORT (ws, xhttp, tcp)" ;; esac
   case "$TUNNEL_TRANSPORT" in xhttp|grpc|mkcp) ;; *) die "invalid inter-server transport (choose xhttp, grpc, mkcp)" ;; esac
-  case "$MODE" in standalone|panel) ;; *) die "invalid mode: $MODE (standalone, panel)" ;; esac
   case "$LINK" in xray|ikev2) ;; *) die "invalid tunnel type: $LINK (xray, ikev2)" ;; esac
 }
 need_root() { dry || [[ $EUID -eq 0 ]] || die "please run as root:  sudo -i  then run the command again"; }
@@ -219,20 +208,17 @@ tunnel_port_in_use() {
     ss -Hlun "sport = :$1" 2>/dev/null | grep -q .
   else port_in_use "$1"; fi
 }
+wait_port() {
+  local i; for (( i=0; i<$2; i++ )); do tunnel_port_in_use "$1" && return 0; sleep 1; done; return 1
+}
 open_tunnel_firewall() {
   if tunnel_is_udp; then open_firewall_udp "$1"; else open_firewall "$1"; fi
 }
 next_free_tunnel_port() {
   local p="$1"
-  while tunnel_port_in_use "$p" || [[ "$p" == "$USER_PORT" ]]; do p=$((p + 1)); (( p <= 65535 )) || die "no free tunnel port"; done
+  while tunnel_port_in_use "$p"; do p=$((p + 1)); (( p <= 65535 )) || die "no free tunnel port"; done
   echo "$p"
 }
-next_free_port() {
-  local p="$1"
-  while port_in_use "$p" || [[ "$p" == "${2:-}" ]]; do p=$((p + 1)); done
-  echo "$p"
-}
-
 # ---------- system setup ----------
 pkg_install() {
   if command -v apt-get >/dev/null; then
@@ -242,8 +228,6 @@ pkg_install() {
   elif command -v yum >/dev/null; then yum install -y -q "$@"
   else return 1; fi
 }
-
-try_qrencode() { pkg_install qrencode || true; }
 
 install_deps() {
   dry && return 0
@@ -256,10 +240,7 @@ install_deps() {
     if command -v apt-get >/dev/null; then pkgs+=(iproute2); else pkgs+=(iproute); fi
     run_step "Installing dependencies" pkg_install "${pkgs[@]}"
   fi
-  # QR codes are a nice-to-have: never fail the install because of them
-  if ! command -v qrencode >/dev/null; then
-    run_step "Installing QR code tool (optional)" try_qrencode
-  fi
+
 }
 
 find_xray() {
@@ -281,23 +262,16 @@ xray_installer() {
   rm -f "$tmp"
 }
 
-install_xray() {
-  if dry; then find_xray || die "dry-run needs an xray binary (set XRAY_BIN=/path/to/xray)"; return 0; fi
-  if [[ -x /usr/local/bin/xray && -f /etc/systemd/system/xray.service ]]; then
-    XRAY_BIN=/usr/local/bin/xray
-    ok "Xray already installed ${D}($("$XRAY_BIN" version | head -1 | awk '{print $2}'))${N}"
-    return 0
-  fi
-  if [[ -n "$XRAY_ZIP" && ! -f "$XRAY_ZIP" ]]; then die "zip not found: $XRAY_ZIP"; fi
-  if ! curl -fsS --max-time 10 -o /dev/null https://github.com 2>/dev/null && [[ -z "$XRAY_ZIP" ]]; then
-    die "GitHub is not reachable from this server.
-      Download Xray-linux-64.zip from github.com/XTLS/Xray-core/releases on another machine,
-      copy it here, then run:  $(self_cmd) ${CMD} --xray-zip /root/Xray-linux-64.zip"
-  fi
-  run_step "Installing Xray (official XTLS installer)" xray_installer
+install_exit_xray() {
+  if find_xray; then return 0; fi
+  dry && die "dry-run needs an existing Xray binary (set XRAY_BIN=/path/to/xray)"
+  systemctl cat xray.service >/dev/null 2>&1 && die "existing Xray service without a usable binary; repair it yourself first"
+  [[ -z "$XRAY_ZIP" || -f "$XRAY_ZIP" ]] || die "zip not found: $XRAY_ZIP"
+  run_step "Installing Xray for the tunnel exit" xray_installer
   XRAY_BIN=/usr/local/bin/xray
   [[ -x "$XRAY_BIN" ]] || die "Xray install failed (log: $LOG)"
-  ok "Xray $("$XRAY_BIN" version | head -1 | awk '{print $2}') ready"
+  # Stop only the default service just created by this installation.
+  systemctl disable --now xray.service >/dev/null 2>&1 || true
 }
 
 apply_sysctl() {
@@ -350,35 +324,36 @@ open_firewall() {
   fi
 }
 
-backup_config() {
-  dry && return 0
-  [[ -f "$XRAY_CONFIG" ]] || return 0
-  [[ -f "$STATE_DIR/config.json.orig" ]] || cp -a "$XRAY_CONFIG" "$STATE_DIR/config.json.orig"
-}
-
-apply_config() {
+apply_exit_config() {
   local new="$1"
   if ! "$XRAY_BIN" run -test -config "$new" >>"$LOG" 2>&1; then
-    die "generated Xray config is invalid — is Xray up to date? (log: $LOG)"
+    rm -f "$new"; die "generated tunnel exit config is invalid (log: $LOG)"
   fi
-  install -m 640 "$new" "$XRAY_CONFIG"
-  rm -f "$new"
+  install -m 600 "$new" "$XRAY_CONFIG"; rm -f "$new"
   if dry; then ok "dry-run: wrote $XRAY_CONFIG"; return 0; fi
-  # let the service user read the config without making it world-readable
-  local svc_user; svc_user="$(systemctl show xray -p User --value 2>/dev/null || true)"
-  if [[ -n "$svc_user" && "$svc_user" != root ]] && id "$svc_user" >/dev/null 2>&1; then
-    chgrp "$(id -gn "$svc_user")" "$XRAY_CONFIG"
-  elif [[ -n "$svc_user" && "$svc_user" != root ]]; then
-    chmod 644 "$XRAY_CONFIG"
-  fi
-  systemctl enable xray >/dev/null 2>&1 || true
-  systemctl restart xray
+  cat > "$EXIT_UNIT" <<EOF
+[Unit]
+Description=CoreX dedicated tunnel exit (not a user proxy)
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=simple
+DynamicUser=yes
+LoadCredential=exit.json:$XRAY_CONFIG
+ExecStart="$XRAY_BIN" run -config \${CREDENTIALS_DIRECTORY}/exit.json
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable --now corex-exit.service
   sleep 2
-  if ! systemctl is-active --quiet xray; then
-    journalctl -u xray -n 20 --no-pager >>"$LOG" 2>&1 || true
-    die "Xray failed to start (log: $LOG)"
-  fi
-  ok "Xray configured and running"
+  systemctl is-active --quiet corex-exit.service || die "CoreX exit service failed (journalctl -u corex-exit)"
+  ok "CoreX tunnel exit running in its own service"
 }
 
 install_self() {
@@ -653,7 +628,7 @@ open_firewall_udp() {
 # ---------- panels: Marzban / Marzneshin / PasarGuard / x-ui ----------
 MIN_XRAY="25.10.15"        # first Xray with the VLESS reverse proxy
 PANEL_CT=""; PANEL_XRAY=""; PANEL_CFG=""; PANEL_CFG_IN=""; PANEL_DIR=""; PANEL_ENV=""; NO_XRAY=0
-CORE_UPDATED=0; PANEL_ENV_CHANGED=0
+
 
 panel_name() {
   case "$1" in
@@ -696,7 +671,7 @@ detect_panel() {
   fi
   [[ -z "$PANEL" && -d /usr/local/x-ui ]] && PANEL=xui
   [[ -n "$PANEL" ]] || die "no supported panel found on this server (Marzban, Marzneshin, PasarGuard, 3x-ui/x-ui).
-      Use standalone mode, or pass --panel NAME."
+      Install and configure a supported panel before running CoreX."
 }
 
 # run the panel's own Xray (inside its container when it has one)
@@ -706,6 +681,11 @@ ver_ge() { [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" == "$2" ]]; }
 # find the panel's container, config file and Xray binary
 panel_locate() {
   local inner
+  if dry; then
+    case "$PANEL" in marzban|marzneshin|pasarguard|xui) ;; *) die "dry-run requires explicit --panel NAME";; esac
+    find_xray || die "dry-run needs an Xray binary (set XRAY_BIN=/path/to/xray)"
+    return 0
+  fi
   case "$PANEL" in
     marzban|marzneshin)
       have_docker || die "$(panel_name "$PANEL") runs in Docker, but Docker is not reachable"
@@ -720,15 +700,16 @@ panel_locate() {
       PANEL_XRAY="$(ct_env "$PANEL_CT" XRAY_EXECUTABLE_PATH)"; PANEL_XRAY="${PANEL_XRAY:-/usr/local/bin/xray}"
       PANEL_CFG_IN="$inner"
       PANEL_CFG="$(host_path "$PANEL_CT" "$inner" || true)"
-      [[ -n "$PANEL_CFG" && -f "$PANEL_CFG" ]] || die "could not find $(panel_name "$PANEL")'s Xray config ($inner) on this server"
       PANEL_DIR="$(ct_label "$PANEL_CT" com.docker.compose.project.working_dir)"
       [[ "$PANEL" == marzban && -n "$PANEL_DIR" ]] && PANEL_ENV="$PANEL_DIR/.env"
       ;;
     pasarguard)
+      have_docker || die "PasarGuard not found in Docker"
       PANEL_CT="$(ct_by_image "$RE_PG_NODE")"
-      if [[ -n "$PANEL_CT" ]]; then PANEL_XRAY=/usr/local/bin/xray; else NO_XRAY=1; fi
+      if [[ -n "$PANEL_CT" ]]; then PANEL_XRAY=/usr/local/bin/xray; elif [[ -n "$(ct_by_image "$RE_PG_PANEL")" ]]; then NO_XRAY=1; else die "PasarGuard not found"; fi
       ;;
     xui)
+      [[ -d /usr/local/x-ui ]] || systemctl cat x-ui.service >/dev/null 2>&1 || die "x-ui not found on this server"
       find_xray || die "no Xray found for x-ui — set XRAY_BIN=/path/to/xray"
       ;;
     *) die "unknown panel: $PANEL (marzban, marzneshin, pasarguard, xui)" ;;
@@ -740,188 +721,10 @@ panel_locate() {
   [[ -n "$v" ]] || die "could not run the panel's Xray ($PANEL_XRAY)"
   ok "Found $(panel_name "$PANEL") ${D}(Xray $v${PANEL_CT:+ · container $PANEL_CT})${N}"
   if [[ "$LINK" != ikev2 ]] && ! ver_ge "$v" "$MIN_XRAY"; then
-    if [[ "$PANEL" == marzban || "$PANEL" == marzneshin ]]; then
-      panel_fetch_core
-      v="$(xr version 2>/dev/null | awk 'NR==1{print $2}')"
-      ver_ge "$v" "$MIN_XRAY" || die "the new Xray core does not run inside the container"
-      ok "Updated the panel's Xray core ${D}(→ $v, the old one is kept)${N}"
-      return 0
-    fi
     local how="update the Xray core of your panel"
     [[ "$PANEL" == xui ]] && how="panel → Xray version → switch to the latest"
     die "your panel's Xray is $v — the tunnel needs $MIN_XRAY or newer.
       To fix it, $how — then run this again."
-  fi
-}
-
-# Marzban / Marzneshin ship an old Xray: put a current one next to the panel's data
-# (same idea as 'marzban core-update'); the container switches to it on restart
-panel_fetch_core() {
-  local arch inner host tmp
-  case "$(uname -m)" in
-    x86_64|amd64) arch=64 ;; aarch64|arm64) arch=arm64-v8a ;; armv7*) arch=arm32-v7a ;;
-    *) die "unsupported CPU: $(uname -m)" ;;
-  esac
-  inner="${PANEL_CFG_IN%/*}/xray-core"; host="${PANEL_CFG%/*}/xray-core"
-  tmp="$(mktemp -d)"
-  if [[ -n "$XRAY_ZIP" ]]; then
-    [[ -f "$XRAY_ZIP" ]] || die "zip not found: $XRAY_ZIP"
-    cp "$XRAY_ZIP" "$tmp/x.zip"
-  elif ! run_step "Downloading a current Xray core for the panel" \
-        curl -fsSL --max-time 120 -o "$tmp/x.zip" "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-$arch.zip"; then
-    rm -rf "$tmp"
-    die "could not download Xray (GitHub blocked?). Get Xray-linux-$arch.zip on another machine,
-      copy it here and run again with:  --xray-zip /root/Xray-linux-$arch.zip"
-  fi
-  mkdir -p "$host"
-  unzip -oq "$tmp/x.zip" xray -d "$host" || { rm -rf "$tmp"; die "bad Xray zip"; }
-  chmod 755 "$host/xray"; rm -rf "$tmp"
-  PANEL_XRAY="$inner/xray"; CORE_UPDATED=1
-}
-
-# point the container at the new core (Marzban: .env · Marzneshin: compose file)
-panel_use_core() {
-  [[ $CORE_UPDATED -eq 1 ]] || return 0
-  if [[ "$PANEL" == marzban ]]; then
-    [[ -n "$PANEL_ENV" && -f "$PANEL_ENV" ]] || return 1
-    sed -i '/^[[:space:]]*XRAY_EXECUTABLE_PATH[[:space:]]*=/d' "$PANEL_ENV"
-    [[ -z "$(tail -c1 "$PANEL_ENV")" ]] || echo >>"$PANEL_ENV"
-    printf 'XRAY_EXECUTABLE_PATH = "%s"\n' "$PANEL_XRAY" >>"$PANEL_ENV"
-  else
-    local f; f="$(ct_label "$PANEL_CT" com.docker.compose.project.config_files)"; f="${f%%,*}"
-    [[ -n "$f" && -f "$f" ]] && grep -qE '^[[:space:]]*-?[[:space:]]*XRAY_EXECUTABLE_PATH[:=]' "$f" || return 1
-    sed -i -E "s#^([[:space:]]*XRAY_EXECUTABLE_PATH:[[:space:]]*).*#\1\"$PANEL_XRAY\"#; s#^([[:space:]]*-[[:space:]]*XRAY_EXECUTABLE_PATH=).*#\1$PANEL_XRAY#" "$f"
-  fi
-  PANEL_ENV_CHANGED=1
-}
-
-# --- Marzban: keep the tunnel inbound out of user management (.env) ---
-marzban_exclude() {  # add | del
-  local f="$PANEL_ENV" cur new w
-  [[ -n "$f" && -f "$f" ]] || return 1
-  cur="$(sed -nE 's/^[[:space:]]*XRAY_EXCLUDE_INBOUND_TAGS[[:space:]]*=[[:space:]]*"?([^"]*)"?.*/\1/p' "$f" | tail -1)"
-  new=""
-  for w in $cur; do [[ "$w" == corex-in ]] || new+="${new:+ }$w"; done
-  [[ "$1" == add ]] && new+="${new:+ }corex-in"
-  [[ "$new" == "$cur" ]] && return 0
-  sed -i '/^[[:space:]]*XRAY_EXCLUDE_INBOUND_TAGS[[:space:]]*=/d' "$f"
-  [[ -z "$(tail -c1 "$f")" ]] || echo >>"$f"
-  [[ -n "$new" ]] && printf 'XRAY_EXCLUDE_INBOUND_TAGS = "%s"\n' "$new" >>"$f"
-  PANEL_ENV_CHANGED=1
-}
-
-# add (or remove) the tunnel inbound and the routing rule in the panel's Xray config
-panel_rewrite() {  # add | del
-  local cfg="$PANEL_CFG" tmp="${PANEL_CFG%/*}/.corex-new.json" tmp_in="${PANEL_CFG_IN%/*}/.corex-new.json"
-  command -v jq >/dev/null || run_step "Installing jq" pkg_install jq
-  jq -e '.inbounds' "$cfg" >/dev/null 2>&1 || { warn "could not read $cfg as plain JSON"; return 1; }
-  if [[ "$1" == add ]]; then
-    local ib='null' ob='null'
-    if [[ "$DIRECTION" == direct ]]; then ob="$(tunnel_outbound_json)"; else ib="$(tunnel_inbound_json)"; fi
-    jq --argjson ib "$ib" --argjson ob "$ob" --arg to "$(tunnel_target)" '
-      .inbounds = ([.inbounds[]? | select(.tag != "corex-in")] + (if $ib then [$ib] else [] end))
-      | .outbounds = ([.outbounds[]? | select(.tag != "corex-out")] + (if $ob then [$ob] else [] end))
-      | .routing = (.routing // {})
-      | .routing.rules = [.routing.rules[]? | select(.ruleTag != "corex")]
-      | .routing.rules += [{ "type": "field", "ruleTag": "corex", "outboundTag": $to,
-          "inboundTag": [ .inbounds[] | .tag // empty | select(. != "corex-in" and (test("^api"; "i") | not)) ] }]
-    ' "$cfg" >"$tmp" || { rm -f "$tmp"; return 1; }
-    [[ "$(jq '.routing.rules[-1].inboundTag | length' "$tmp")" -gt 0 ]] \
-      || { rm -f "$tmp"; warn "the panel has no inbounds yet — add one in the panel first"; return 1; }
-    local assets; assets="$(ct_env "$PANEL_CT" XRAY_ASSETS_PATH)"
-    if ! docker exec ${assets:+-e "XRAY_LOCATION_ASSET=$assets"} "$PANEL_CT" "$PANEL_XRAY" run -test -c "$tmp_in" >>"$LOG" 2>&1; then
-      rm -f "$tmp"; warn "the panel's Xray rejected the new config (log: $LOG)"; return 1
-    fi
-  else
-    jq '.inbounds = [.inbounds[]? | select(.tag != "corex-in")]
-        | .outbounds = [.outbounds[]? | select(.tag != "corex-out")]
-        | if .routing.rules then .routing.rules = [.routing.rules[] | select(.ruleTag != "corex")] else . end
-       ' "$cfg" >"$tmp" || { rm -f "$tmp"; return 1; }
-  fi
-  if dry; then mv "$tmp" "$STATE_DIR/panel-config.json"; ok "dry-run: wrote $STATE_DIR/panel-config.json"; return 0; fi
-  cat "$tmp" >"$cfg"; rm -f "$tmp"   # keep the file's owner and mode
-}
-
-panel_restart() {
-  local svc files proj
-  svc="$(ct_label "$PANEL_CT" com.docker.compose.service)"
-  proj="$(ct_label "$PANEL_CT" com.docker.compose.project)"
-  files="$(ct_label "$PANEL_CT" com.docker.compose.project.config_files)"
-  if [[ "${PANEL_ENV_CHANGED:-0}" -eq 1 && -n "$svc" && -n "$PANEL_DIR" ]]; then
-    # .env changes need a re-created container; only this service is touched
-    local args=() f; IFS=, read -ra f <<<"$files"
-    for files in "${f[@]}"; do args+=(-f "$files"); done
-    dc "${args[@]}" -p "$proj" --project-directory "$PANEL_DIR" up -d --force-recreate --no-deps "$svc"
-    PANEL_CT="$(docker ps --filter "label=com.docker.compose.project=$proj" \
-      --filter "label=com.docker.compose.service=$svc" --format '{{.Names}}' | head -1)"
-  else
-    docker restart "$PANEL_CT"
-  fi
-}
-
-# reverse: the panel must open the tunnel port · direct: the container must stay up
-panel_is_up() {
-  if [[ "$DIRECTION" == reverse ]]; then
-    local i; for (( i=0; i<60; i++ )); do tunnel_port_in_use "$TUNNEL_PORT" && return 0; sleep 1; done; return 1
-  fi
-  local i up=0
-  for (( i = 0; i < 20; i++ )); do
-    sleep 1
-    if [[ "$(docker inspect -f '{{.State.Running}}' "$PANEL_CT" 2>/dev/null)" == true ]]; then
-      up=$((up + 1)); (( up >= 8 )) && return 0
-    else up=0; fi
-  done
-  return 1
-}
-
-wait_port() {  # wait_port PORT SECONDS
-  local i; for (( i = 0; i < $2; i++ )); do port_in_use "$1" && return 0; sleep 1; done; return 1
-}
-
-# Marzban / Marzneshin: patch the panel's Xray config for the user
-panel_apply() {
-  local snap="$STATE_DIR/panel-config.before.json" env_snap="$STATE_DIR/panel-env.before" compose=""
-  if ! dry; then
-    cp -a "$PANEL_CFG" "$snap"
-    [[ -f "$STATE_DIR/panel-config.orig.json" ]] || cp -a "$PANEL_CFG" "$STATE_DIR/panel-config.orig.json"
-    [[ -n "$PANEL_ENV" && -f "$PANEL_ENV" ]] && cp -a "$PANEL_ENV" "$env_snap"
-    compose="$(ct_label "$PANEL_CT" com.docker.compose.project.config_files)"; compose="${compose%%,*}"
-    [[ -n "$compose" && -f "$compose" ]] && cp -a "$compose" "$STATE_DIR/panel-compose.before" || compose=""
-  fi
-  panel_rewrite add || return 1
-  dry && return 0
-  if [[ "$PANEL" == marzban && "$DIRECTION" == reverse ]]; then
-    marzban_exclude add || warn "could not edit $PANEL_ENV — add  XRAY_EXCLUDE_INBOUND_TAGS = \"corex-in\"  there yourself"
-  fi
-  if ! panel_use_core; then
-    cat "$snap" >"$PANEL_CFG"; [[ -f "$env_snap" ]] && cat "$env_snap" >"$PANEL_ENV"
-    rm -f "$snap" "$env_snap" "$STATE_DIR/panel-compose.before"
-    warn "could not switch the panel to the new Xray core ($PANEL_XRAY) — set XRAY_EXECUTABLE_PATH to it yourself"
-    return 1
-  fi
-  run_step "Restarting $(panel_name "$PANEL")" panel_restart || true
-  if panel_is_up; then
-    ok "Added the tunnel to $(panel_name "$PANEL") ${D}(all user inbounds now exit via Kharej)${N}"
-    rm -f "$snap" "$env_snap" "$STATE_DIR/panel-compose.before"
-    return 0
-  fi
-  warn "the panel did not come up with the tunnel — undoing the change"
-  cat "$snap" >"$PANEL_CFG"
-  [[ -f "$env_snap" ]] && cat "$env_snap" >"$PANEL_ENV"
-  [[ -n "$compose" ]] && cat "$STATE_DIR/panel-compose.before" >"$compose"
-  PANEL_ENV_CHANGED=1
-  run_step "Restarting $(panel_name "$PANEL")" panel_restart || true
-  rm -f "$snap" "$env_snap" "$STATE_DIR/panel-compose.before"
-  die "$(panel_name "$PANEL") did not accept the tunnel (log: $LOG). Your panel config was restored."
-}
-
-panel_remove() {
-  if panel_rewrite del; then
-    [[ "$PANEL" == marzban ]] && { marzban_exclude del || true; }
-    run_step "Restarting $(panel_name "$PANEL")" panel_restart || true
-    ok "Removed the tunnel from $(panel_name "$PANEL")"
-  else
-    warn "remove the 'corex-in' inbound / 'corex-out' outbound and the 'corex' rule from your panel yourself"
   fi
 }
 
@@ -1053,55 +856,6 @@ tunnel_target() { [[ "${DIRECTION:-reverse}" == direct || "${LINK:-xray}" == ike
 ike_dns_json() { printf '{ "servers": ["1.1.1.1", "8.8.8.8"], "queryStrategy": "UseIPv4", "tag": "corex-dns" }'; }
 uses_outbound() { [[ "${DIRECTION:-reverse}" == direct || "${LINK:-xray}" == ikev2 ]]; }
 
-user_stream_json() {
-  case "$TRANSPORT" in
-    ws)    printf '{ "network": "ws", "wsSettings": { "path": "%s" } }' "$USER_PATH" ;;
-    xhttp) printf '{ "network": "xhttp", "xhttpSettings": { "path": "%s" } }' "$USER_PATH" ;;
-    tcp)   printf '{ "network": "raw" }' ;;
-  esac
-}
-
-write_iran_standalone_config() {
-  local f; f="$(mktemp --suffix=.json)"
-  cat > "$f" <<EOF
-{
-  "log": { "loglevel": "warning" },
-  "inbounds": [
-    $(uses_outbound || printf '%s,' "$(tunnel_inbound_json)")
-    {
-      "tag": "user-in",
-      "listen": "0.0.0.0",
-      "port": $USER_PORT,
-      "protocol": "vless",
-      "settings": {
-        "clients": [ { "id": "$USER_UUID", "email": "user1" } ],
-        "decryption": "$USER_DEC"
-      },
-      "streamSettings": $(user_stream_json),
-      "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true }
-    },
-    {
-      "tag": "test-socks",
-      "listen": "127.0.0.1",
-      "port": $TEST_SOCKS_PORT,
-      "protocol": "socks",
-      "settings": { "udp": true }
-    }
-  ],
-  "outbounds": [
-    $(uses_outbound && printf '%s,' "$(tunnel_outbound_json)")
-    { "tag": "block", "protocol": "blackhole" }
-  ],$([[ "$LINK" == ikev2 ]] && printf '\n  "dns": %s,' "$(ike_dns_json)")
-  "routing": {
-    "rules": [
-      { "type": "field", "inboundTag": ["user-in", "test-socks"$([[ "$LINK" == ikev2 ]] && printf ', "corex-dns"')], "outboundTag": "$(tunnel_target)" }
-    ]
-  }
-}
-EOF
-  echo "$f"
-}
-
 write_kharej_config() {
   local f; f="$(mktemp --suffix=.json)"
   if [[ "$DIRECTION" == direct ]]; then
@@ -1183,33 +937,10 @@ EOF
   echo "$f"
 }
 
-client_link() {
-  local q="encryption=${USER_ENC}&security=none"
-  case "$TRANSPORT" in
-    ws)    q+="&type=ws&path=$(printf '%s' "$USER_PATH" | sed 's#/#%2F#g')" ;;
-    xhttp) q+="&type=xhttp&path=$(printf '%s' "$USER_PATH" | sed 's#/#%2F#g')&mode=auto" ;;
-    tcp)   q+="&type=tcp" ;;
-  esac
-  printf 'vless://%s@%s:%s?%s#CoreX' "$USER_UUID" "$PUBLIC_IP" "$USER_PORT" "$q"
-}
-
-show_qr() {
-  command -v qrencode >/dev/null || return 0
-  [[ -t 1 ]] || return 0
-  qrencode -t ANSIUTF8 -m 2 "$1" | sed 's/^/  /'
-}
-
 print_kharej_cmd() {
   label "STEP 2 ${ARROW}${BOLD}${C} run this on your KHAREJ server:"
   printf '  %s%s kharej --token '\''%s'\''%s\n' "$Y" "$(remote_cmd)" "$(make_token)" "$N"
 }
-print_client_link() {
-  local link; link="$(client_link)"
-  label "CLIENT LINK ${D}(v2rayNG · v2rayN · Hiddify · Streisand)${N}"
-  printf '  %s%s%s\n\n' "$G" "$link" "$N"
-  show_qr "$link"
-}
-
 # ---------- commands ----------
 cmd_iran() {
   need_root; validate_common
@@ -1217,7 +948,7 @@ cmd_iran() {
   if [[ "$DIRECTION" == direct ]]; then
     is_ipv4 "$KHAREJ_IP" || die "direct mode needs the Kharej server's IP:  --kharej-ip 1.2.3.4"
   fi
-  title "Setting up the IRAN server ${D}(${MODE} · ${DIRECTION}$([[ "$LINK" == ikev2 ]] && echo " · IKEv2"))${N}"
+  title "Setting up the IRAN server ${D}(panel · ${DIRECTION}$([[ "$LINK" == ikev2 ]] && echo " · IKEv2"))${N}"
   : >>"$LOG"
   [[ "$LINK" == ikev2 ]] && warn "$IKE_PERSONAL_NOTE"
 
@@ -1226,18 +957,10 @@ cmd_iran() {
     [[ $TUNNEL_PORT_SET -eq 0 ]] || die "port $TUNNEL_PORT is already in use"
     TUNNEL_PORT="$(next_free_tunnel_port "$TUNNEL_PORT")"
   fi
-  if [[ "$MODE" == standalone ]] && port_in_use "$USER_PORT"; then
-    [[ $USER_PORT_SET -eq 0 ]] || die "port $USER_PORT is already in use"
-    USER_PORT="$(next_free_port "$USER_PORT" "$TUNNEL_PORT")"
-  fi
   validate_common
-
+  detect_panel
+  panel_locate
   install_deps
-  if [[ "$MODE" == panel ]]; then
-    detect_panel; panel_locate
-  else
-    install_xray
-  fi
   [[ "$LINK" == ikev2 ]] && install_strongswan
 
   [[ -n "$PUBLIC_IP" ]] || PUBLIC_IP="$(detect_ip)"
@@ -1248,13 +971,7 @@ cmd_iran() {
   TUNNEL_UUID=""; TUNNEL_DEC=""; TUNNEL_ENC=""; IKE_PSK=""
   if [[ "$LINK" == ikev2 ]]; then IKE_PSK="$(openssl rand -hex 32)"
   else TUNNEL_UUID="$(gen_uuid)"; gen_vlessenc; TUNNEL_DEC="$VLESS_DEC"; TUNNEL_ENC="$VLESS_ENC"; TUNNEL_PATH="$(openssl rand -hex 12)"; fi
-  USER_UUID=""; USER_DEC=""; USER_ENC=""; USER_PATH=""
-  if [[ "$MODE" == standalone ]]; then
-    USER_UUID="$(gen_uuid)"; gen_vlessenc; USER_DEC="$VLESS_DEC"; USER_ENC="$VLESS_ENC"
-    USER_PATH="/$(openssl rand -hex 6)"
-  fi
-  PANEL_AUTO=0
-  save_state ROLE MODE LINK DIRECTION KHAREJ_IP PANEL PANEL_AUTO PUBLIC_IP TUNNEL_PORT USER_PORT TRANSPORT TUNNEL_UUID TUNNEL_DEC TUNNEL_ENC TUNNEL_TRANSPORT TUNNEL_PATH IKE_PSK USER_UUID USER_DEC USER_ENC USER_PATH
+  save_state ROLE LINK DIRECTION KHAREJ_IP PANEL PUBLIC_IP TUNNEL_PORT TUNNEL_UUID TUNNEL_DEC TUNNEL_ENC TUNNEL_TRANSPORT TUNNEL_PATH IKE_PSK
   if [[ "$LINK" == ikev2 ]]; then ok "Generated fresh keys ${D}(IKEv2 pre-shared key)${N}"
   else ok "Generated fresh keys ${D}(VLESS + ML-KEM/X25519 encryption)${N}"; fi
 
@@ -1262,59 +979,35 @@ cmd_iran() {
     ike_setup
     [[ "$DIRECTION" == reverse ]] && open_firewall_udp 500 4500
   fi
-  if [[ "$MODE" == standalone ]]; then
-    backup_config
-    apply_config "$(write_iran_standalone_config)"
-    if [[ "$LINK" == xray && "$DIRECTION" == reverse ]]; then open_tunnel_firewall "$TUNNEL_PORT"; fi; open_firewall "$USER_PORT"
-  else
-    if [[ "$LINK" == xray && ( "$PANEL" == marzban || "$PANEL" == marzneshin ) ]]; then
-      [[ "$DIRECTION" == reverse ]] && open_tunnel_firewall "$TUNNEL_PORT"
-      if panel_apply; then PANEL_AUTO=1
-      else warn "could not add the tunnel automatically — follow the steps below"; fi
-      save_state ROLE MODE LINK DIRECTION KHAREJ_IP PANEL PANEL_AUTO PUBLIC_IP TUNNEL_PORT USER_PORT TRANSPORT TUNNEL_UUID TUNNEL_DEC TUNNEL_ENC TUNNEL_TRANSPORT TUNNEL_PATH IKE_PSK USER_UUID USER_DEC USER_ENC USER_PATH
-    else
-      [[ "$LINK" == xray && "$DIRECTION" == reverse ]] && open_tunnel_firewall "$TUNNEL_PORT"
-    fi
-  fi
+  if [[ "$LINK" == xray && "$DIRECTION" == reverse ]]; then open_tunnel_firewall "$TUNNEL_PORT"; fi
   tune_network
   install_self
 
   echo; hr
   if [[ "$LINK" == ikev2 && "$DIRECTION" == direct ]]; then
-    printf '  %s %sIRAN server is ready%s  %sIKEv2 → Kharej %s%s' "$TICK" "$BOLD$G" "$N" "$D" "$KHAREJ_IP" "$N"
+    printf '  %s %sIRAN tunnel settings prepared%s  %sIKEv2 → Kharej %s%s' "$TICK" "$BOLD$G" "$N" "$D" "$KHAREJ_IP" "$N"
   elif [[ "$LINK" == ikev2 ]]; then
-    printf '  %s %sIRAN server is ready%s  %sIKEv2 · waiting for Kharej on UDP 500/4500%s' "$TICK" "$BOLD$G" "$N" "$D" "$N"
+    printf '  %s %sIRAN tunnel settings prepared%s  %sIKEv2 · waiting for Kharej on UDP 500/4500%s' "$TICK" "$BOLD$G" "$N" "$D" "$N"
   elif [[ "$DIRECTION" == direct ]]; then
-    printf '  %s %sIRAN server is ready%s  %stunnel → Kharej %s:%s%s' "$TICK" "$BOLD$G" "$N" "$D" "$KHAREJ_IP" "$TUNNEL_PORT" "$N"
+    printf '  %s %sIRAN tunnel settings prepared%s  %stunnel → Kharej %s:%s%s' "$TICK" "$BOLD$G" "$N" "$D" "$KHAREJ_IP" "$TUNNEL_PORT" "$N"
   else
-    printf '  %s %sIRAN server is ready%s  %stunnel port %s%s' "$TICK" "$BOLD$G" "$N" "$D" "$TUNNEL_PORT" "$N"
+    printf '  %s %sIRAN tunnel settings prepared%s  %stunnel port %s%s' "$TICK" "$BOLD$G" "$N" "$D" "$TUNNEL_PORT" "$N"
   fi
-  [[ "$MODE" == standalone ]] && printf '  %s·  user port %s%s' "$D" "$USER_PORT" "$N"
   echo; hr
-
-  if [[ "$MODE" == panel ]]; then
-    if [[ $PANEL_AUTO -eq 1 ]]; then print_panel_notes; else print_panel_snippet; fi
-  fi
+  print_panel_snippet
   print_kharej_cmd
-  if [[ "$MODE" == standalone ]]; then
-    print_client_link
-    printf '  %sThe link works once the Kharej side is up. Check anytime:%s %s%s status%s\n\n' \
-      "$D" "$N" "$C" "$(self_cmd)" "$N"
-  fi
+  info "The existing panel attaches the tunnel and manages all users and routing."
+
 }
 
 print_panel_snippet() {
-  local f="$STATE_DIR/panel-snippet.txt" where tags='"YOUR-INBOUND-TAG"'
+  local f="$STATE_DIR/panel-snippet.txt" where tags='"YOUR-PANEL-INBOUND-TAG"'
   case "$PANEL" in
     marzban)    where="Marzban dashboard → Core Settings" ;;
     marzneshin) where="Marzneshin → Nodes → this node → Xray config" ;;
     pasarguard) where="PasarGuard → Settings → Cores → your Xray core" ;;
     *)          where="x-ui → Xray Configs → Advanced Template" ;;
   esac
-  if [[ -n "$PANEL_CFG" ]] && command -v jq >/dev/null; then
-    tags="$(jq -c '[.inbounds[]? | .tag // empty | select(. != "corex-in" and (test("^api";"i")|not))] | .[]' "$PANEL_CFG" 2>/dev/null | paste -sd, - | sed 's/,/, /g')"
-    [[ -n "$tags" ]] || tags='"YOUR-INBOUND-TAG"'
-  fi
   {
     if uses_outbound; then
       echo "=== 1) Add this object to \"outbounds\" ==="
@@ -1324,11 +1017,11 @@ print_panel_snippet() {
       tunnel_inbound_json
     fi
     echo
-    echo "=== 2) Add this rule at the END of \"routing\".\"rules\" (list your user inbounds' tags) ==="
+    echo "=== 2) Configure routing in your panel using this example; choose existing inbound tags and priority ==="
     if [[ "$LINK" == ikev2 ]]; then
       echo "{ \"type\": \"field\", \"ruleTag\": \"corex\", \"inboundTag\": [$tags, \"corex-dns\"], \"outboundTag\": \"$(tunnel_target)\" }"
       echo
-      echo "=== 3) Set \"dns\" to this (so names are resolved abroad, not by Iran's DNS) ==="
+      echo "=== 3) Optional DNS example: merge into existing panel DNS settings only if appropriate; do not overwrite existing DNS ==="
       ike_dns_json; echo
     else
       echo "{ \"type\": \"field\", \"ruleTag\": \"corex\", \"inboundTag\": [$tags], \"outboundTag\": \"$(tunnel_target)\" }"
@@ -1338,13 +1031,15 @@ print_panel_snippet() {
         marzban)
           echo; echo "=== 3) Keep the tunnel out of user management: add this line to ${PANEL_ENV:-/opt/marzban/.env} ==="
           echo 'XRAY_EXCLUDE_INBOUND_TAGS = "corex-in"'
-          echo "    then run:  marzban restart" ;;
+          echo "    Preserve existing excluded tags and apply via the panel management workflow." ;;
         pasarguard)
           echo; echo "=== 3) In the same core, put  corex-in  in \"Exclude inbound tags\" ==="
           echo "    The tunnel port opens on the node server. If the node is another server,"
           echo "    run this script there instead, or pass --public-ip NODE-IP." ;;
         marzneshin)
           echo; echo "=== 3) Do not add the 'corex-in' inbound to any service ===" ;;
+        xui)
+          echo; echo "=== 3) Keep corex-in in the core template, not as a user-managed inbound ===" ;;
       esac
     fi
   } > "$f"
@@ -1354,27 +1049,11 @@ print_panel_snippet() {
   printf '\n  %sSave and restart the core. Also saved to %s%s\n' "$D" "$f" "$N"
 }
 
-print_panel_notes() {
-  echo
-  if [[ "$LINK" == xray && "$DIRECTION" == reverse ]]; then
-    case "$PANEL" in
-      marzban)    printf '  %sThe tunnel inbound is hidden from users (XRAY_EXCLUDE_INBOUND_TAGS).%s\n' "$D" "$N" ;;
-      marzneshin) printf '  %sIn Marzneshin, do %snot%s%s add the corex-in inbound to any service.%s\n' "$D" "$N$BOLD" "$N" "$D" "$N" ;;
-    esac
-    [[ "$PANEL" == marzban ]] && printf '  %sMarzban nodes get the same config: users on a node need their own tunnel.%s\n' "$D" "$N"
-  fi
-  printf '  %sNew inbound later? Run %s%s panel-sync%s%s so it uses the tunnel too.%s\n' "$D" "$N$C" "$(self_cmd)" "$N" "$D" "$N"
-}
-
-cmd_panel_sync() {
-  need_root; load_state
-  [[ "$ROLE" == iran && "${PANEL:-}" =~ ^(marzban|marzneshin)$ ]] || die "panel-sync is for Marzban / Marzneshin on the Iran server"
-  [[ "${LINK:-xray}" == xray ]] || die "panel-sync is only supported for Xray links"
-  require_new_transport
-  title "Syncing the tunnel with $(panel_name "$PANEL")"
-  panel_locate
-  panel_apply || die "could not update the panel config (log: $LOG)"
-  PANEL_AUTO=1; echo
+cmd_panel_snippet() {
+  load_state
+  [[ "$ROLE" == iran && -n "${PANEL:-}" ]] || die "panel-snippet is for Iran"
+  [[ "${LINK:-xray}" == ikev2 ]] || require_new_transport
+  print_panel_snippet
 }
 
 cmd_kharej() {
@@ -1415,18 +1094,17 @@ cmd_kharej() {
   fi
   : >>"$LOG"
   install_deps
-  install_xray
-  ROLE=kharej; MODE=""
-  save_state ROLE MODE LINK DIRECTION IRAN_IP KHAREJ_IP TUNNEL_PORT TUNNEL_UUID TUNNEL_ENC TUNNEL_DEC TUNNEL_TRANSPORT TUNNEL_PATH
-  backup_config
-  apply_config "$(write_kharej_config)"
+  install_exit_xray
+  ROLE=kharej
+  save_state ROLE LINK DIRECTION IRAN_IP KHAREJ_IP TUNNEL_PORT TUNNEL_UUID TUNNEL_ENC TUNNEL_DEC TUNNEL_TRANSPORT TUNNEL_PATH
+  apply_exit_config "$(write_kharej_config)"
   [[ "$DIRECTION" == direct ]] && open_tunnel_firewall "$TUNNEL_PORT"
   tune_network
   install_self
   dry && return 0
 
   if tunnel_is_udp; then
-    info "mKCP uses UDP; TCP connection checks are not applicable. Run status on Iran to verify end-to-end connectivity."
+    info "mKCP uses UDP; TCP connection checks are not applicable. Check forwarding with an existing client configured by your panel."
     return 0
   fi
   if [[ "$DIRECTION" == direct ]]; then
@@ -1461,7 +1139,7 @@ cmd_kharej() {
   [[ -t 1 ]] && printf '\r\e[K'
   echo; hr
   if [[ $connected -eq 1 ]]; then
-    printf '  %s %sTunnel is UP%s  %sKharej ⇢ Iran %s:%s%s\n' "$TICK" "$BOLD$G" "$N" "$D" "$IRAN_IP" "$TUNNEL_PORT" "$N"
+    printf '  %s %sTCP connection established%s  %sKharej ⇢ Iran %s:%s%s\n' "$TICK" "$BOLD$G" "$N" "$D" "$IRAN_IP" "$TUNNEL_PORT" "$N"
     hr
     printf '\n  %sAll done here. Your users connect to the Iran server.%s\n\n' "$W" "$N"
   else
@@ -1477,15 +1155,15 @@ cmd_kharej_ikev2() {
   : >>"$LOG"
   install_deps
   install_strongswan
-  ROLE=kharej; MODE=""; TUNNEL_PORT=""
-  save_state ROLE MODE LINK DIRECTION IRAN_IP KHAREJ_IP IKE_PSK
+  ROLE=kharej; TUNNEL_PORT=""
+  save_state ROLE LINK DIRECTION IRAN_IP KHAREJ_IP IKE_PSK
   ike_setup
   [[ "$DIRECTION" == direct ]] && open_firewall_udp 500 4500
   tune_network
   install_self
   dry && return 0
   if tunnel_is_udp; then
-    info "mKCP uses UDP; TCP connection checks are not applicable. Run status on Iran to verify end-to-end connectivity."
+    info "mKCP uses UDP; TCP connection checks are not applicable. Check forwarding with an existing client configured by your panel."
     return 0
   fi
   if [[ "$DIRECTION" == direct ]]; then
@@ -1514,12 +1192,12 @@ cmd_kharej_ikev2() {
 cmd_status() {
   load_state
   LINK="${LINK:-xray}"
-  title "CoreX Tunnel status ${D}· ${ROLE}${MODE:+ · $MODE} · ${DIRECTION}$([[ "$LINK" == ikev2 ]] && echo " · IKEv2")${N}"
+  title "CoreX Tunnel status ${D}· ${ROLE} · ${DIRECTION}$([[ "$LINK" == ikev2 ]] && echo " · IKEv2")${N}"
   dry && return 0
   if [[ "$ROLE" == kharej && "$LINK" == ikev2 ]]; then ike_status; echo; return 0; fi
-  if [[ "${MODE:-}" == panel ]]; then info "Xray is managed by your panel ${D}($(panel_name "${PANEL:-xui}"))${N}"
-  elif systemctl is-active --quiet xray 2>/dev/null; then ok "Xray service running"
-  else printf '  %s Xray service is NOT running  %s(journalctl -u xray -n 30)%s\n' "$CROSS" "$D" "$N"; fi
+  if [[ "$ROLE" == iran ]]; then info "Xray and user management belong to the existing panel"
+  elif systemctl is-active --quiet corex-exit.service 2>/dev/null; then ok "CoreX exit service running"
+  else warn "CoreX exit service is not running (journalctl -u corex-exit)"; fi
 
   if [[ "$ROLE" == iran && "$LINK" == ikev2 ]]; then
     ike_status
@@ -1540,17 +1218,9 @@ cmd_status() {
     else printf '  %s Kharej is NOT connected on :%s\n' "$CROSS" "$TUNNEL_PORT"; fi
   fi
   if [[ "$ROLE" == iran ]]; then
-    if [[ "$MODE" == standalone ]]; then
-      local t0 t1 exit_ip="" try
-      for try in 1 2 3; do   # a fresh tunnel needs a moment to register
-        t0=$(date +%s%N)
-        exit_ip="$(curl -s --max-time 10 --socks5-hostname "127.0.0.1:$TEST_SOCKS_PORT" https://api.ipify.org || true)"
-        t1=$(date +%s%N)
-        is_ipv4 "$exit_ip" && break; sleep 2
-      done
-      if is_ipv4 "$exit_ip"; then ok "Internet through tunnel ${D}(exit IP $exit_ip, $(( (t1 - t0) / 1000000 )) ms)${N}"
-      else printf '  %s Test request through the tunnel failed\n' "$CROSS"; fi
-    fi
+    info "Verify end-to-end traffic with a client from your existing panel. This check is transport-only."
+  elif tunnel_is_udp; then
+    :
   elif [[ "$DIRECTION" == direct ]]; then
     if port_in_use "$TUNNEL_PORT"; then
       local n; n="$(ss -Htn state established "( sport = :$TUNNEL_PORT )" 2>/dev/null | wc -l)"
@@ -1575,50 +1245,24 @@ cmd_token() {
   print_kharej_cmd; echo
 }
 
-cmd_link() {
-  load_state
-  [[ "$ROLE" == iran && "$MODE" == standalone ]] || die "the client link exists on the Iran server in standalone mode"
-  print_client_link
-}
-
 cmd_uninstall() {
-  need_root
-  load_state
+  need_root; load_state
   title "Removing CoreX Tunnel"
   LINK="${LINK:-xray}"
-  [[ "$LINK" == ikev2 ]] && ike_remove
-  if [[ "$ROLE" == kharej && "$LINK" == ikev2 ]]; then
-    :   # no Xray on this side
-  elif [[ "${MODE:-}" == panel ]]; then
-    if [[ "${PANEL_AUTO:-0}" -eq 1 ]]; then
-      if ! dry; then panel_locate >/dev/null; panel_remove; fi
-    else
-      if [[ "$LINK" == ikev2 ]]; then warn "remove the 'corex-out' outbound, the 'corex' rule and the 'corex-dns' DNS tag from your panel"
-      elif [[ "$DIRECTION" == direct ]]; then warn "remove the 'corex-out' outbound and the 'corex' rule from your panel"
-      else warn "remove the 'corex-in' inbound and the 'corex' rule from your panel"; fi
-      [[ "${PANEL:-}" == marzban && "$DIRECTION" == reverse ]] && warn "and 'corex-in' from XRAY_EXCLUDE_INBOUND_TAGS in Marzban's .env"
-    fi
-  elif ! dry; then
-    if [[ $PURGE -eq 1 ]]; then
-      local tmp; tmp="$(mktemp)"
-      if curl -fsSL --max-time 60 -o "$tmp" "$XRAY_INSTALLER" && bash "$tmp" remove --purge >>"$LOG" 2>&1; then
-        ok "Xray removed"
-      else
-        warn "could not run the Xray remover; Xray is left installed"
-      fi
-      rm -f "$tmp"
-    elif [[ -f "$STATE_DIR/config.json.orig" ]]; then
-      install -m 644 "$STATE_DIR/config.json.orig" "$XRAY_CONFIG"
-      systemctl restart xray 2>/dev/null || true
-      ok "Restored your previous Xray config"
-    else
-      systemctl disable --now xray >/dev/null 2>&1 || true
-      ok "Stopped Xray ${D}(no previous config to restore)${N}"
-    fi
+  # Old releases modified shared Xray configuration and/or installed user inbounds.
+  [[ -z "${MODE+x}" ]] || die "legacy installation: use its original CoreX version to uninstall before migrating"
+  if [[ "$ROLE" == iran ]]; then
+    [[ $PANEL_DETACHED -eq 1 ]] || die "first remove ONLY CoreX tunnel objects, rule, and (if used) DNS tag from the existing panel, then run uninstall --panel-detached"
+  fi
+  if [[ "$LINK" == ikev2 ]]; then ike_remove; fi
+  if [[ "$ROLE" == kharej && "$LINK" == xray ]] && ! dry; then
+    systemctl disable --now corex-exit.service
+    rm -f "$EXIT_UNIT"
+    systemctl daemon-reload
   fi
   if ! dry; then rm -f "$SYSCTL_FILE" "$SELF_BIN"; fi
   rm -rf "$STATE_DIR"
-  ok "CoreX Tunnel removed"; echo
+  ok "CoreX Tunnel removed; panel and Xray package remain untouched"
 }
 
 # ---------- interactive menu ----------
@@ -1638,8 +1282,8 @@ run_sub() {
   return 0
 }
 wizard_reset() {
-  MODE=standalone; DIRECTION=reverse; LINK=xray; TUNNEL_TRANSPORT=xhttp; TUNNEL_PATH=""; KHAREJ_IP=""; TOKEN=""; PURGE=0
-  TUNNEL_PORT=8443; TUNNEL_PORT_SET=0; USER_PORT=2083; USER_PORT_SET=0; TRANSPORT=ws
+  DIRECTION=reverse; LINK=xray; TUNNEL_TRANSPORT=xhttp; TUNNEL_PATH=""; KHAREJ_IP=""; TOKEN=""; PANEL_DETACHED=0; PANEL=""
+  TUNNEL_PORT=8443; TUNNEL_PORT_SET=0
 }
 pause() { printf '\n  %sPress Enter to return to the menu…%s' "$D" "$N" >/dev/tty; read -r _ </dev/tty || true; }
 
@@ -1650,13 +1294,13 @@ menu() {
     local state="not set up" choice=""
     if [[ -f "$STATE_FILE" ]]; then
       # shellcheck disable=SC1090
-      state="$(source "$STATE_FILE"; echo "${ROLE}${MODE:+ · $MODE}${LINK:+ · $LINK}")"
+      state="$(source "$STATE_FILE"; echo "${ROLE}${PANEL:+ · $PANEL}${LINK:+ · $LINK}")"
     fi
     printf '    %sThis server:%s %s\n\n' "$D" "$N" "$state"
     printf '    %s1)%s Set up %sIRAN%s server    %s(entry · run this first)%s\n' "$C" "$N" "$BOLD" "$N" "$D" "$N"
     printf '    %s2)%s Set up %sKHAREJ%s server  %s(exit · paste the token)%s\n' "$C" "$N" "$BOLD" "$N" "$D" "$N"
     printf '    %s3)%s Status\n' "$C" "$N"
-    printf '    %s4)%s Show token / client link\n' "$C" "$N"
+    printf '    %s4)%s Show token / panel tunnel settings\n' "$C" "$N"
     printf '    %s5)%s Uninstall\n' "$C" "$N"
     printf '    %s0)%s Exit\n\n' "$C" "$N"
     ask choice "Choose" "1"
@@ -1675,12 +1319,9 @@ menu() {
 wizard_iran() {
   [[ -f "$STATE_FILE" ]] && { warn "this server is already set up — see Status, or Uninstall first"; pause; return; }
   title "IRAN server"
-  printf '    %s1)%s Standalone  %s(recommended · installs Xray, gives you a client link)%s\n' "$C" "$N" "$D" "$N"
-  printf '    %s2)%s Panel       %s(Marzban · Marzneshin · PasarGuard · 3x-ui / x-ui)%s\n\n' "$C" "$N" "$D" "$N"
-  local m adv
-  ask m "Mode" "1"
-  [[ "$m" == 2 ]] && MODE=panel || MODE=standalone
-  echo
+  local adv
+  info "An existing supported panel is required; CoreX does not manage users."
+  ask PANEL "Panel (auto / marzban / marzneshin / pasarguard / xui)" "auto"
   printf '    %s1)%s Reverse  %s(recommended · Kharej connects to Iran)%s\n' "$C" "$N" "$D" "$N"
   printf '    %s2)%s Direct   %s(Iran connects to Kharej · only if your route allows it)%s\n\n' "$C" "$N" "$D" "$N"
   local d l
@@ -1710,10 +1351,6 @@ wizard_iran() {
       ask TUNNEL_PORT "Tunnel port (Kharej connects here)" "$TUNNEL_PORT"
     fi
     TUNNEL_PORT_SET=1
-    if [[ "$MODE" == standalone ]]; then
-      ask USER_PORT "User port" "$USER_PORT"; USER_PORT_SET=1
-      ask TRANSPORT "Transport (ws / xhttp / tcp)" "$TRANSPORT"
-    fi
   fi
   run_sub cmd_iran
   pause
@@ -1733,8 +1370,11 @@ wizard_uninstall() {
   local yn p
   ask yn "Remove CoreX Tunnel from this server?" "y/N"
   [[ "$yn" =~ ^[Yy]$ ]] || return
-  ask p "Also remove Xray completely?" "y/N"
-  [[ "$p" =~ ^[Yy]$ ]] && PURGE=1
+  if [[ "$(source "$STATE_FILE"; echo "$ROLE")" == iran ]]; then
+    ask p "Have you removed ONLY the CoreX tunnel entries from your panel?" "y/N"
+    [[ "$p" =~ ^[Yy]$ ]] || return
+    PANEL_DETACHED=1
+  fi
   run_sub cmd_uninstall
   pause
 }
@@ -1743,7 +1383,7 @@ show_saved() {
   load_state
   if [[ "$ROLE" == iran ]]; then
     print_kharej_cmd
-    [[ "$MODE" == standalone ]] && print_client_link
+    print_panel_snippet
     echo
   else
     info "This is the Kharej server — the token and link live on the Iran server."
@@ -1756,9 +1396,8 @@ case "$CMD" in
   kharej)    cmd_kharej ;;
   status)    cmd_status ;;
   token)     cmd_token ;;
-  link)      cmd_link ;;
   uninstall) cmd_uninstall ;;
-  panel-sync) cmd_panel_sync ;;
+  panel-snippet|panel-sync) cmd_panel_snippet ;;
   help|-h|--help) usage ;;
   *) usage; exit 1 ;;
 esac
