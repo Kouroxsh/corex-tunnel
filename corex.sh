@@ -12,7 +12,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.5.1"
+VERSION="1.6.0"
 # Set this to your repo's raw URL after publishing, so printed commands are one-liners.
 RAW_URL="https://raw.githubusercontent.com/kouroxsh/corex-tunnel/main/corex.sh"
 
@@ -32,6 +32,7 @@ TRANSPORT="ws"        # ws | xhttp | tcp
 MODE="standalone"     # standalone | panel
 DIRECTION="reverse"   # reverse: Kharej dials Iran | direct: Iran dials Kharej
 LINK="xray"           # xray: VLESS tunnel | ikev2: IPsec tunnel in the kernel (personal use)
+TUNNEL_TRANSPORT=xhttp; TUNNEL_PATH=""  # independent of user transport
 KHAREJ_IP=""
 PANEL=""              # panel mode: auto | marzban | marzneshin | pasarguard | xui
 PUBLIC_IP=""
@@ -123,6 +124,7 @@ usage() {
     --panel NAME              marzban | marzneshin | pasarguard | xui  (default: auto-detect)
     --tunnel-port N           tunnel port (on Iran; on Kharej if --direct) (default 8443)
     --user-port N             port your users connect to            (default 2083)
+    --tunnel-transport xhttp|grpc|mkcp   inter-server transport (default xhttp, mKCP uses UDP)
     --transport ws|xhttp|tcp  user transport                        (default ws)
     --public-ip IP            Iran IP for the token (auto-detected)
 
@@ -147,6 +149,7 @@ while [[ $# -gt 0 ]]; do
     --tunnel-port) TUNNEL_PORT="${2:?}"; TUNNEL_PORT_SET=1; shift 2 ;;
     --user-port)   USER_PORT="${2:?}"; USER_PORT_SET=1; shift 2 ;;
     --transport)   TRANSPORT="${2:?}"; shift 2 ;;
+    --tunnel-transport) TUNNEL_TRANSPORT="${2:?}"; shift 2 ;;
     --mode)        MODE="${2:?}"; shift 2 ;;
     --panel)       PANEL="${2:?}"; MODE=panel; shift 2 ;;
     --public-ip)   PUBLIC_IP="${2:?}"; shift 2 ;;
@@ -198,6 +201,7 @@ validate_common() {
   is_port "$USER_PORT"   || die "invalid user port: $USER_PORT"
   [[ "$TUNNEL_PORT" != "$USER_PORT" ]] || die "tunnel port and user port must differ"
   case "$TRANSPORT" in ws|xhttp|tcp) ;; *) die "invalid transport: $TRANSPORT (ws, xhttp, tcp)" ;; esac
+  case "$TUNNEL_TRANSPORT" in xhttp|grpc|mkcp) ;; *) die "invalid inter-server transport (choose xhttp, grpc, mkcp)" ;; esac
   case "$MODE" in standalone|panel) ;; *) die "invalid mode: $MODE (standalone, panel)" ;; esac
   case "$LINK" in xray|ikev2) ;; *) die "invalid tunnel type: $LINK (xray, ikev2)" ;; esac
 }
@@ -207,6 +211,21 @@ port_in_use() {
   dry && return 1
   command -v ss >/dev/null || return 1
   ss -Hltn "sport = :$1" 2>/dev/null | grep -q .
+}
+tunnel_is_udp() { [[ "$LINK" == xray && "$TUNNEL_TRANSPORT" == mkcp ]]; }
+tunnel_port_in_use() {
+  if tunnel_is_udp; then
+    dry && return 1
+    ss -Hlun "sport = :$1" 2>/dev/null | grep -q .
+  else port_in_use "$1"; fi
+}
+open_tunnel_firewall() {
+  if tunnel_is_udp; then open_firewall_udp "$1"; else open_firewall "$1"; fi
+}
+next_free_tunnel_port() {
+  local p="$1"
+  while tunnel_port_in_use "$p" || [[ "$p" == "$USER_PORT" ]]; do p=$((p + 1)); (( p <= 65535 )) || die "no free tunnel port"; done
+  echo "$p"
 }
 next_free_port() {
   local p="$1"
@@ -842,7 +861,9 @@ panel_restart() {
 
 # reverse: the panel must open the tunnel port · direct: the container must stay up
 panel_is_up() {
-  if [[ "$DIRECTION" == reverse ]]; then wait_port "$TUNNEL_PORT" 60; return; fi
+  if [[ "$DIRECTION" == reverse ]]; then
+    local i; for (( i=0; i<60; i++ )); do tunnel_port_in_use "$TUNNEL_PORT" && return 0; sleep 1; done; return 1
+  fi
   local i up=0
   for (( i = 0; i < 20; i++ )); do
     sleep 1
@@ -933,6 +954,7 @@ save_state() {
 load_state() {
   [[ -f "$STATE_FILE" ]] || die "CoreX Tunnel is not set up on this server yet"
   # shellcheck disable=SC1090
+  TUNNEL_TRANSPORT=""; TUNNEL_PATH=""
   source "$STATE_FILE"
 }
 
@@ -945,20 +967,35 @@ detect_ip() {
   ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}'
 }
 
-# reverse: IRAN-IP|port|uuid|encryption       (Kharej is the client)
-# direct:  d|KHAREJ-IP|port|uuid|decryption   (Kharej is the server)
+# cx2 reverse: r|IRAN-IP|port|uuid|encryption|transport|path
+# cx2 direct:  d|KHAREJ-IP|port|uuid|decryption|transport|path
 # ikev2:   i|r-or-d|IRAN-IP|KHAREJ-IP|psk     (KHAREJ-IP empty when reverse)
 make_token() {
   if [[ "${LINK:-xray}" == ikev2 ]]; then
     printf 'cx1:%s' "$(printf 'i|%s|%s|%s|%s' "${DIRECTION:0:1}" "$PUBLIC_IP" "$KHAREJ_IP" "$IKE_PSK" | base64 -w0)"
   elif [[ "${DIRECTION:-reverse}" == direct ]]; then
-    printf 'cx1:%s' "$(printf 'd|%s|%s|%s|%s' "$KHAREJ_IP" "$TUNNEL_PORT" "$TUNNEL_UUID" "$TUNNEL_DEC" | base64 -w0)"
+    require_new_transport
+    printf 'cx2:%s' "$(printf 'd|%s|%s|%s|%s|%s|%s' "$KHAREJ_IP" "$TUNNEL_PORT" "$TUNNEL_UUID" "$TUNNEL_DEC" "$TUNNEL_TRANSPORT" "$TUNNEL_PATH" | base64 -w0)"
   else
-    printf 'cx1:%s' "$(printf '%s|%s|%s|%s' "$PUBLIC_IP" "$TUNNEL_PORT" "$TUNNEL_UUID" "$TUNNEL_ENC" | base64 -w0)"
+    require_new_transport
+    printf 'cx2:%s' "$(printf 'r|%s|%s|%s|%s|%s|%s' "$PUBLIC_IP" "$TUNNEL_PORT" "$TUNNEL_UUID" "$TUNNEL_ENC" "$TUNNEL_TRANSPORT" "$TUNNEL_PATH" | base64 -w0)"
   fi
 }
 
 # ---------- JSON builders ----------
+require_new_transport() {
+  case "$TUNNEL_TRANSPORT" in xhttp|grpc|mkcp) ;; *) die "legacy Raw TCP tunnel: uninstall and set up both servers again";; esac
+  [[ "$TUNNEL_PATH" =~ ^[0-9a-f]{24}$ ]] || die "invalid tunnel path"
+}
+tunnel_stream_json() {
+  require_new_transport
+  case "$TUNNEL_TRANSPORT" in
+    xhttp) printf '{"network":"xhttp","xhttpSettings":{"path":"/%s","mode":"auto"}}' "$TUNNEL_PATH" ;;
+    grpc) printf '{"network":"grpc","grpcSettings":{"serviceName":"%s"}}' "$TUNNEL_PATH" ;;
+    mkcp) printf '{"network":"kcp","kcpSettings":{}}' ;;
+  esac
+}
+
 tunnel_inbound_json() {
   cat <<EOF
 {
@@ -970,7 +1007,7 @@ tunnel_inbound_json() {
     "clients": [ { "id": "$TUNNEL_UUID", "email": "corex-bridge", "reverse": { "tag": "r-out" } } ],
     "decryption": "$TUNNEL_DEC"
   },
-  "streamSettings": { "network": "raw", "sockopt": { "tcpKeepAliveIdle": 60, "tcpKeepAliveInterval": 20 } }
+  "streamSettings": $(tunnel_stream_json)
 }
 EOF
 }
@@ -1005,7 +1042,7 @@ EOF
     "id": "$TUNNEL_UUID",
     "encryption": "$TUNNEL_ENC"
   },
-  "streamSettings": { "network": "raw", "sockopt": { "tcpKeepAliveIdle": 60, "tcpKeepAliveInterval": 20 } }
+  "streamSettings": $(tunnel_stream_json)
 }
 EOF
 }
@@ -1081,7 +1118,7 @@ write_kharej_config() {
         "clients": [ { "id": "$TUNNEL_UUID", "email": "corex-iran" } ],
         "decryption": "$TUNNEL_DEC"
       },
-      "streamSettings": { "network": "raw", "sockopt": { "tcpKeepAliveIdle": 60, "tcpKeepAliveInterval": 20 } }
+      "streamSettings": $(tunnel_stream_json)
     }
   ],
   "outbounds": [
@@ -1132,7 +1169,7 @@ EOF
         "encryption": "$TUNNEL_ENC",
         "reverse": { "tag": "r-in" }
       },
-      "streamSettings": { "network": "raw", "sockopt": { "tcpKeepAliveIdle": 60, "tcpKeepAliveInterval": 20 } }
+      "streamSettings": $(tunnel_stream_json)
     },
     { "tag": "block", "protocol": "blackhole" }
   ],
@@ -1185,9 +1222,9 @@ cmd_iran() {
   [[ "$LINK" == ikev2 ]] && warn "$IKE_PERSONAL_NOTE"
 
   # pick free ports automatically unless the user chose them
-  if [[ "$LINK" == xray && "$DIRECTION" == reverse ]] && port_in_use "$TUNNEL_PORT"; then
+  if [[ "$LINK" == xray && "$DIRECTION" == reverse ]] && tunnel_port_in_use "$TUNNEL_PORT"; then
     [[ $TUNNEL_PORT_SET -eq 0 ]] || die "port $TUNNEL_PORT is already in use"
-    TUNNEL_PORT="$(next_free_port "$TUNNEL_PORT")"
+    TUNNEL_PORT="$(next_free_tunnel_port "$TUNNEL_PORT")"
   fi
   if [[ "$MODE" == standalone ]] && port_in_use "$USER_PORT"; then
     [[ $USER_PORT_SET -eq 0 ]] || die "port $USER_PORT is already in use"
@@ -1210,14 +1247,14 @@ cmd_iran() {
   ROLE=iran
   TUNNEL_UUID=""; TUNNEL_DEC=""; TUNNEL_ENC=""; IKE_PSK=""
   if [[ "$LINK" == ikev2 ]]; then IKE_PSK="$(openssl rand -hex 32)"
-  else TUNNEL_UUID="$(gen_uuid)"; gen_vlessenc; TUNNEL_DEC="$VLESS_DEC"; TUNNEL_ENC="$VLESS_ENC"; fi
+  else TUNNEL_UUID="$(gen_uuid)"; gen_vlessenc; TUNNEL_DEC="$VLESS_DEC"; TUNNEL_ENC="$VLESS_ENC"; TUNNEL_PATH="$(openssl rand -hex 12)"; fi
   USER_UUID=""; USER_DEC=""; USER_ENC=""; USER_PATH=""
   if [[ "$MODE" == standalone ]]; then
     USER_UUID="$(gen_uuid)"; gen_vlessenc; USER_DEC="$VLESS_DEC"; USER_ENC="$VLESS_ENC"
     USER_PATH="/$(openssl rand -hex 6)"
   fi
   PANEL_AUTO=0
-  save_state ROLE MODE LINK DIRECTION KHAREJ_IP PANEL PANEL_AUTO PUBLIC_IP TUNNEL_PORT USER_PORT TRANSPORT TUNNEL_UUID TUNNEL_DEC TUNNEL_ENC IKE_PSK USER_UUID USER_DEC USER_ENC USER_PATH
+  save_state ROLE MODE LINK DIRECTION KHAREJ_IP PANEL PANEL_AUTO PUBLIC_IP TUNNEL_PORT USER_PORT TRANSPORT TUNNEL_UUID TUNNEL_DEC TUNNEL_ENC TUNNEL_TRANSPORT TUNNEL_PATH IKE_PSK USER_UUID USER_DEC USER_ENC USER_PATH
   if [[ "$LINK" == ikev2 ]]; then ok "Generated fresh keys ${D}(IKEv2 pre-shared key)${N}"
   else ok "Generated fresh keys ${D}(VLESS + ML-KEM/X25519 encryption)${N}"; fi
 
@@ -1228,15 +1265,15 @@ cmd_iran() {
   if [[ "$MODE" == standalone ]]; then
     backup_config
     apply_config "$(write_iran_standalone_config)"
-    if [[ "$LINK" == xray && "$DIRECTION" == reverse ]]; then open_firewall "$TUNNEL_PORT" "$USER_PORT"; else open_firewall "$USER_PORT"; fi
+    if [[ "$LINK" == xray && "$DIRECTION" == reverse ]]; then open_tunnel_firewall "$TUNNEL_PORT"; fi; open_firewall "$USER_PORT"
   else
     if [[ "$LINK" == xray && ( "$PANEL" == marzban || "$PANEL" == marzneshin ) ]]; then
-      [[ "$DIRECTION" == reverse ]] && open_firewall "$TUNNEL_PORT"
+      [[ "$DIRECTION" == reverse ]] && open_tunnel_firewall "$TUNNEL_PORT"
       if panel_apply; then PANEL_AUTO=1
       else warn "could not add the tunnel automatically — follow the steps below"; fi
-      save_state ROLE MODE LINK DIRECTION KHAREJ_IP PANEL PANEL_AUTO PUBLIC_IP TUNNEL_PORT USER_PORT TRANSPORT TUNNEL_UUID TUNNEL_DEC TUNNEL_ENC IKE_PSK USER_UUID USER_DEC USER_ENC USER_PATH
+      save_state ROLE MODE LINK DIRECTION KHAREJ_IP PANEL PANEL_AUTO PUBLIC_IP TUNNEL_PORT USER_PORT TRANSPORT TUNNEL_UUID TUNNEL_DEC TUNNEL_ENC TUNNEL_TRANSPORT TUNNEL_PATH IKE_PSK USER_UUID USER_DEC USER_ENC USER_PATH
     else
-      [[ "$LINK" == xray && "$DIRECTION" == reverse ]] && open_firewall "$TUNNEL_PORT"
+      [[ "$LINK" == xray && "$DIRECTION" == reverse ]] && open_tunnel_firewall "$TUNNEL_PORT"
     fi
   fi
   tune_network
@@ -1332,6 +1369,8 @@ print_panel_notes() {
 cmd_panel_sync() {
   need_root; load_state
   [[ "$ROLE" == iran && "${PANEL:-}" =~ ^(marzban|marzneshin)$ ]] || die "panel-sync is for Marzban / Marzneshin on the Iran server"
+  [[ "${LINK:-xray}" == xray ]] || die "panel-sync is only supported for Xray links"
+  require_new_transport
   title "Syncing the tunnel with $(panel_name "$PANEL")"
   panel_locate
   panel_apply || die "could not update the panel config (log: $LOG)"
@@ -1343,8 +1382,8 @@ cmd_kharej() {
   if [[ -f "$STATE_FILE" ]]; then die "already set up. Use '$(self_cmd) status', or uninstall first to start over."; fi
   TOKEN="$(printf '%s' "$TOKEN" | tr -d "[:space:]'\"")"
   [[ -n "$TOKEN" ]] || die "missing token — copy it from the Iran server's output"
-  [[ "$TOKEN" == cx1:* ]] || die "that doesn't look like an corex token (it starts with cx1:)"
-  local raw; raw="$(printf '%s' "${TOKEN#cx1:}" | base64 -d 2>/dev/null)" || die "token is damaged — copy the whole line again"
+  [[ "$TOKEN" == cx1:* || "$TOKEN" == cx2:* ]] || die "invalid CoreX token"
+  local raw; raw="$(printf '%s' "${TOKEN#*:}" | base64 -d 2>/dev/null)" || die "token is damaged — copy the whole line again"
   IRAN_IP=""; TUNNEL_ENC=""; TUNNEL_DEC=""; IKE_PSK=""
   if [[ "$raw" == i\|* ]]; then
     local d; LINK=ikev2
@@ -1352,21 +1391,25 @@ cmd_kharej() {
     [[ "$d" == d ]] && DIRECTION=direct || DIRECTION=reverse
     { is_ipv4 "$IRAN_IP" && [[ "$IKE_PSK" =~ ^[0-9a-f]{64}$ ]]; } || die "token is damaged — copy the whole line again"
     cmd_kharej_ikev2; return
-  elif [[ "$raw" == d\|* ]]; then
+  elif [[ "$TOKEN" == cx2:* && "$raw" == d\|* ]]; then
     DIRECTION=direct
-    IFS='|' read -r _ KHAREJ_IP TUNNEL_PORT TUNNEL_UUID TUNNEL_DEC <<<"$raw"
+    IFS='|' read -r _ KHAREJ_IP TUNNEL_PORT TUNNEL_UUID TUNNEL_DEC TUNNEL_TRANSPORT TUNNEL_PATH <<<"$raw"
     { is_ipv4 "$KHAREJ_IP" && is_port "$TUNNEL_PORT" && [[ -n "$TUNNEL_UUID" && -n "$TUNNEL_DEC" ]]; } \
       || die "token is damaged — copy the whole line again"
-  else
+  elif [[ "$TOKEN" == cx2:* && "$raw" == r\|* ]]; then
     DIRECTION=reverse
-    IFS='|' read -r IRAN_IP TUNNEL_PORT TUNNEL_UUID TUNNEL_ENC <<<"$raw"
+    IFS='|' read -r _ IRAN_IP TUNNEL_PORT TUNNEL_UUID TUNNEL_ENC TUNNEL_TRANSPORT TUNNEL_PATH <<<"$raw"
     { is_ipv4 "$IRAN_IP" && is_port "$TUNNEL_PORT" && [[ -n "$TUNNEL_UUID" && -n "$TUNNEL_ENC" ]]; } \
       || die "token is damaged — copy the whole line again"
+  else
+    die "Legacy Raw TCP tokens are no longer supported. Reinstall both servers."
   fi
+  require_new_transport
+  [[ "$TUNNEL_UUID" =~ ^[0-9a-fA-F-]{36}$ && "${TUNNEL_DEC}${TUNNEL_ENC}" =~ ^[a-zA-Z0-9._-]+$ ]] || die "invalid tunnel credentials"
 
   if [[ "$DIRECTION" == direct ]]; then
     title "Setting up the KHAREJ server ${D}(direct · Iran connects to :$TUNNEL_PORT)${N}"
-    port_in_use "$TUNNEL_PORT" && die "port $TUNNEL_PORT is busy here. On the Iran server: uninstall, then set up again with another tunnel port."
+    tunnel_port_in_use "$TUNNEL_PORT" && die "port $TUNNEL_PORT is busy here. On the Iran server: uninstall, then set up again with another tunnel port."
   else
     title "Setting up the KHAREJ server ${D}(→ Iran $IRAN_IP:$TUNNEL_PORT)${N}"
   fi
@@ -1374,14 +1417,18 @@ cmd_kharej() {
   install_deps
   install_xray
   ROLE=kharej; MODE=""
-  save_state ROLE MODE DIRECTION IRAN_IP KHAREJ_IP TUNNEL_PORT TUNNEL_UUID TUNNEL_ENC TUNNEL_DEC
+  save_state ROLE MODE LINK DIRECTION IRAN_IP KHAREJ_IP TUNNEL_PORT TUNNEL_UUID TUNNEL_ENC TUNNEL_DEC TUNNEL_TRANSPORT TUNNEL_PATH
   backup_config
   apply_config "$(write_kharej_config)"
-  [[ "$DIRECTION" == direct ]] && open_firewall "$TUNNEL_PORT"
+  [[ "$DIRECTION" == direct ]] && open_tunnel_firewall "$TUNNEL_PORT"
   tune_network
   install_self
   dry && return 0
 
+  if tunnel_is_udp; then
+    info "mKCP uses UDP; TCP connection checks are not applicable. Run status on Iran to verify end-to-end connectivity."
+    return 0
+  fi
   if [[ "$DIRECTION" == direct ]]; then
     local me; me="$(detect_ip || true)"
     if is_ipv4 "$me" && [[ "$me" != "$KHAREJ_IP" ]]; then
@@ -1437,6 +1484,10 @@ cmd_kharej_ikev2() {
   tune_network
   install_self
   dry && return 0
+  if tunnel_is_udp; then
+    info "mKCP uses UDP; TCP connection checks are not applicable. Run status on Iran to verify end-to-end connectivity."
+    return 0
+  fi
   if [[ "$DIRECTION" == direct ]]; then
     local me; me="$(detect_ip || true)"
     if is_ipv4 "$me" && [[ -n "$KHAREJ_IP" && "$me" != "$KHAREJ_IP" ]]; then
@@ -1472,6 +1523,11 @@ cmd_status() {
 
   if [[ "$ROLE" == iran && "$LINK" == ikev2 ]]; then
     ike_status
+  elif tunnel_is_udp; then
+    info "mKCP uses UDP. Socket presence alone does not establish tunnel health."
+    if [[ ( "$ROLE" == iran && "$DIRECTION" == reverse ) || ( "$ROLE" == kharej && "$DIRECTION" == direct ) ]]; then
+      if tunnel_port_in_use "$TUNNEL_PORT"; then ok "UDP listener present"; else warn "UDP listener missing"; fi
+    fi
   elif [[ "$ROLE" == iran && "$DIRECTION" == direct ]]; then
     if timeout 5 bash -c "exec 3<>/dev/tcp/$KHAREJ_IP/$TUNNEL_PORT" 2>/dev/null; then
       ok "Kharej $KHAREJ_IP:$TUNNEL_PORT is reachable"
@@ -1515,6 +1571,7 @@ cmd_status() {
 cmd_token() {
   load_state
   [[ "$ROLE" == iran ]] || die "the token is shown on the Iran server"
+  [[ "${LINK:-xray}" == ikev2 ]] || require_new_transport
   print_kharej_cmd; echo
 }
 
@@ -1581,7 +1638,7 @@ run_sub() {
   return 0
 }
 wizard_reset() {
-  MODE=standalone; DIRECTION=reverse; LINK=xray; KHAREJ_IP=""; TOKEN=""; PURGE=0
+  MODE=standalone; DIRECTION=reverse; LINK=xray; TUNNEL_TRANSPORT=xhttp; TUNNEL_PATH=""; KHAREJ_IP=""; TOKEN=""; PURGE=0
   TUNNEL_PORT=8443; TUNNEL_PORT_SET=0; USER_PORT=2083; USER_PORT_SET=0; TRANSPORT=ws
 }
 pause() { printf '\n  %sPress Enter to return to the menu…%s' "$D" "$N" >/dev/tty; read -r _ </dev/tty || true; }
@@ -1629,10 +1686,14 @@ wizard_iran() {
   local d l
   ask d "Tunnel" "1"
   echo
-  printf '    %s1)%s Xray   %s(recommended · hard to detect)%s\n' "$C" "$N" "$D" "$N"
+  printf '    %s1)%s Xray   %s(select inter-server transport)%s\n' "$C" "$N" "$D" "$N"
   printf '    %s2)%s IKEv2  %s(kernel IPsec · fast · easy to detect · personal use only)%s\n\n' "$C" "$N" "$D" "$N"
   ask l "Tunnel type" "1"
-  [[ "$l" == 2 ]] && LINK=ikev2
+  if [[ "$l" == 2 ]]; then LINK=ikev2; else
+    echo; printf '    1) XHTTP (default)\n    2) gRPC (HTTP/2)\n    3) mKCP (UDP)\n'
+    local tsel; ask tsel "Inter-server transport" "1"
+    case "$tsel" in 2) TUNNEL_TRANSPORT=grpc;; 3) TUNNEL_TRANSPORT=mkcp;; *) TUNNEL_TRANSPORT=xhttp;; esac
+  fi
   if [[ "$d" == 2 ]]; then
     DIRECTION=direct
     local t
@@ -1661,7 +1722,7 @@ wizard_iran() {
 wizard_kharej() {
   [[ -f "$STATE_FILE" ]] && { warn "this server is already set up — see Status, or Uninstall first"; pause; return; }
   title "KHAREJ server"
-  printf '    %sPaste the token printed on the Iran server (starts with cx1:)%s\n\n' "$D" "$N"
+  printf '    %sPaste the token printed on the Iran server (starts with cx2: for Xray or cx1: for IKEv2)%s\n\n' "$D" "$N"
   ask TOKEN "Token" ""
   run_sub cmd_kharej
   pause
