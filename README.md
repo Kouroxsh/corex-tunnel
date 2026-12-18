@@ -14,6 +14,22 @@ client ──> Iran :2083 ──┐
 
 No domain, CDN or TLS certificate is needed. Traffic between the two servers is encrypted with VLESS encryption (`mlkem768x25519plus`), and the keys are generated on the Iran server.
 
+## Inter-server transports (1.6)
+
+The Xray link no longer uses bare Raw TCP. Select a transport independently of the client transport:
+
+| Transport | Network | Notes |
+|---|---|---|
+| `xhttp` (default) | TCP / HTTP | Xray XHTTP framing |
+| `grpc` | TCP / HTTP/2 | Alternative HTTP/2 transport |
+| `mkcp` | UDP | Alternative for routes where TCP performance is poor; UDP must be allowed |
+| IKEv2 | UDP / IPsec | Existing personal-use option (`--ikev2`) |
+
+Use `corex iran --tunnel-transport xhttp`, `grpc`, or `mkcp` (or choose it in the menu). The generated `cx2:` token communicates the transport to Kharej. Both servers must run the same new version; old Xray `cx1:` tokens are rejected. IKEv2 still uses `cx1:`. Existing installations must be uninstalled and reconfigured to change the inter-server transport. This is a deliberate breaking change; your user-side transport remains independent and TCP remains available to users.
+
+Transport diversity gives you alternatives to test, not automatic failover or guaranteed filtering resistance. HTTP framing without TLS is not equivalent to HTTPS camouflage, and UDP can be blocked. For mKCP, the tunnel receiver uses UDP on the chosen tunnel port; use the Iran standalone end-to-end status test rather than TCP socket checks. In panel mode test using a real client.
+
+
 ## Install
 
 On the Iran server:
@@ -49,7 +65,7 @@ iperf3 -c <IRAN-IP> -p 5201 -t 5
 iperf3 -c <IRAN-IP> -p 5201 -t 5 -R
 ```
 
-If both directions are fast, the tunnel will be too. If not, this script won't help.
+Good results are a useful baseline, not a guarantee of application throughput. Test UDP separately for mKCP and IKEv2.
 
 ## Direct mode
 
@@ -61,7 +77,7 @@ The Iran server still generates the keys. You give it the Kharej IP, and the tok
 # Iran (or pick 2 at the "Tunnel" prompt in the menu)
 corex iran --direct --kharej-ip <KHAREJ-IP>
 # Kharej
-corex kharej --token 'cx1:...'
+corex kharej --token 'cx2:...'
 # Iran
 corex status
 ```
@@ -128,7 +144,7 @@ corex iran --mode panel             # use the panel on this server
 corex iran --transport xhttp --user-port 443
 corex iran --direct --kharej-ip 1.2.3.4   # Iran connects to Kharej
 corex iran --ikev2                  # IKEv2 tunnel instead of Xray (personal use)
-corex kharej --token 'cx1:...'
+corex kharej --token 'cx2:...'
 corex status                        # on Iran, also sends a test request through the tunnel
 corex token | link                  # print the Kharej command / client link again
 corex panel-sync
@@ -141,6 +157,7 @@ corex uninstall [--purge]           # --purge also removes Xray
 | `--direct --kharej-ip IP` | direct tunnel, Iran connects to Kharej |
 | `--ikev2` | IKEv2/IPsec tunnel between the servers instead of Xray (personal use) |
 | `--tunnel-port`, `--user-port` | default `8443` and `2083` |
+| `--tunnel-transport xhttp\|grpc\|mkcp` | inter-server transport (default XHTTP) |
 | `--transport ws\|xhttp\|tcp` | user transport, default `ws` |
 | `--public-ip` | Iran IP put in the token, detected by default |
 | `--no-tune` | skip BBR and TCP buffer tuning |
@@ -162,7 +179,7 @@ The install log is at `/var/log/corex.log`.
 
 - In a full internet shutdown, this tunnel stops working, like any other.
 - If filtering starts blocking connections from abroad into Iran too, this approach stops working.
-- All users share one TCP connection between the two servers. On a route with heavy packet loss, everyone slows down.
+- The Xray reverse link can share underlying connections; packet loss or congestion may affect multiple users. mKCP uses UDP but does not guarantee better performance.
 - The token and `/etc/corex/corex.env` contain the tunnel keys. Don't share them.
 
 ## License
