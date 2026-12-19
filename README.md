@@ -1,170 +1,123 @@
-# CoreX Tunnel
+# CoreX Tunnel 3.0
 
-CoreX Tunnel is a bash script that sets up an Xray VLESS tunnel between a server in Iran and a server abroad ("Kharej"). The default is a reverse tunnel. A direct tunnel is also available (see [Direct mode](#direct-mode)), and so is an IKEv2/IPsec tunnel for personal use (see [IKEv2 tunnel](#ikev2-tunnel)).
+A Bash-based, panel-independent tunnel orchestrator. CoreX installs and manages existing networking engines; it is not itself a proxy protocol, does not require Xray, and never creates client credentials, subscriptions, or panel inbounds. It does not patch, upgrade, restart, or otherwise modify a panel.
 
-On many Iranian networks, a connection that starts in Iran and goes to a foreign IP gets cut or throttled after the handshake, upload especially. A connection that starts abroad and comes into Iran usually doesn't. So here the Kharej server dials into the Iran server and keeps that connection open. User traffic that reaches the Iran server goes back through it and exits abroad.
+> Development draft. Offline configuration tests pass; real two-host interoperability, firewall behavior and performance/filtering must be verified before production.
 
-```
-client ──> Iran :2083 ──┐
-                        │ tunnel :8443, opened by the Kharej server
-           Kharej <─────┘
-             │
-             └──> internet
-```
+## Two layouts
 
-No domain, CDN or TLS certificate is needed. Traffic between the two servers is encrypted with VLESS encryption (`mlkem768x25519plus`), and the keys are generated on the Iran server.
+| Panel location | Mode | How it works |
+| --- | --- | --- |
+| Kharej (outside) | Reverse port forwarding | CoreX listens on chosen public ports in Iran and forwards TCP/UDP to existing service ports on Kharej. Keep the panel on Kharej; set Iran's public IP as the advertised client address in the panel. |
+| Iran | WireGuard source-policy egress | CoreX routes traffic from a dedicated panel Docker bridge or an explicitly bound source address to the Kharej exit. It leaves the host's default route unchanged. |
 
-## Install
+For the first layout, virtually any TCP/UDP service can be forwarded. For the second, the panel/application must either live on a selected dedicated Docker network or support binding outbound connections to an explicit IPv4 source address. This is not a universal interception of arbitrary host processes. IPv6 and any DNS traffic sent outside the selected source policy are not tunneled.
 
-On the Iran server:
+## Available engines
 
-```bash
-bash <(curl -Ls https://raw.githubusercontent.com/kouroxsh/corex-tunnel/main/corex.sh)
-```
+| Engine | Link transports | Panel location | Traffic |
+| --- | --- | --- | --- |
+| FRP 0.72.1 | WebSocket (default), TCP+TLS, KCP+TLS, QUIC+TLS | Kharej | TCP and UDP port forwarding |
+| Backhaul 0.7.2 | WSS, WSSMux | Kharej | TCP forwarding |
+| Chisel 1.12.0 | SSH-encrypted link over HTTP/WebSocket | Kharej | TCP and UDP port forwarding |
+| WireGuard | Authenticated UDP | Iran | IPv4 source-policy routing, reverse or direct |
 
-Pick `1` and press Enter through the prompts. At the end it prints two things:
+FRP uses a generated self-signed certificate trusted explicitly by the other endpoint and a random auth token. Chisel uses an SSH public-key fingerprint and an allowlist of reverse listener ports. Backhaul's upstream WSS implementation does not verify the peer certificate; it is **not the default** and requires explicit acceptance with `--allow-unverified-peer`. Plain unencrypted Backhaul modes are deliberately not exposed. No domain/CDN is required for these configurations. Transport choice is not a guarantee of filtering resistance.
 
-- a command with a token, to run on the Kharej server
-- a `vless://` client link, with a QR code
+Third-party binaries are downloaded from pinned official release URLs and verified against hardcoded publisher release SHA-256 digests before extraction. No engine source or binary is redistributed in this repository; upstream licenses apply to the corresponding engines.
 
-Run that command on the Kharej server. You can also run the install command there, pick `2`, and paste the token. Once the Kharej side connects, the client link works. The client app has to support VLESS encryption, so use a recent v2rayNG, v2rayN or Hiddify.
+## Quick setup
 
-After install, `corex` is available on both servers and opens the same menu.
-
-Requirements:
-
-- Two Linux servers with root and systemd. Tested on Ubuntu 24.04. Debian and dnf/yum distros should work.
-- The script installs Xray with the official XTLS installer. If GitHub is blocked on the Iran server, download `Xray-linux-64.zip` elsewhere, copy it over, and pass `--xray-zip`.
-- If the default ports (`8443` for the tunnel, `2083` for users) are taken, the next free port is used.
-
-## Test the route first
-
-This only works if connections from Kharej into Iran are open on your route. Check with iperf3:
+Download the same version of the script on both Linux servers (amd64 or arm64, systemd). For this draft use the branch URL:
 
 ```bash
-# Iran
-iperf3 -s -p 5201 -1
-# Kharej: send to Iran, then receive from Iran
-iperf3 -c <IRAN-IP> -p 5201 -t 5
-iperf3 -c <IRAN-IP> -p 5201 -t 5 -R
+curl -fL https://raw.githubusercontent.com/Kouroxsh/corex-tunnel/corex-multi-transport/corex.sh -o /tmp/corex.sh
+sudo bash /tmp/corex.sh
 ```
 
-If both directions are fast, the tunnel will be too. If not, this script won't help.
+Choose Iran, panel location, engine and transport. Provide the public listener ports or the panel source network. Read the resulting `cx3:` token. On Kharej, run the same script and select Kharej, then paste the token. CoreX installs the appropriate engine, writes the configuration and starts its own service. Use `corex status` afterwards.
 
-## Direct mode
+Keep pairing tokens private: they contain credentials and in WireGuard mode the Kharej private key. Transfer them over a trusted channel. The token can be pasted through the interactive menu instead of putting it into shell history.
 
-In direct mode the Iran server connects to the Kharej server, like a normal outbound. Use it when your route from Iran to abroad is not cut, or when the Iran server can't accept incoming connections.
+Local UFW/firewalld modifications are optional (`--open-firewall`); confirm only the appropriate public service ports are exposed. Datacenter/cloud firewall rules may still require an administrator to open the listed ports. Never map a panel admin port unless you intentionally want it reachable.
 
-The Iran server still generates the keys. You give it the Kharej IP, and the token tells the Kharej server which port to listen on:
+### Panel on Kharej: rapid forwarding
 
 ```bash
-# Iran (or pick 2 at the "Tunnel" prompt in the menu)
-corex iran --direct --kharej-ip <KHAREJ-IP>
-# Kharej
-corex kharej --token 'cx1:...'
-# Iran
-corex status
+sudo corex iran --engine frp --transport websocket --ports '443,20000-20020' --open-firewall
 ```
 
-Differences from reverse mode:
+A single port forwards to the same port on Kharej. A range prepares a set of ports for future panel inbounds without rerunning CoreX. Additional syntax:
 
-- The tunnel port (`8443` by default) is opened on the Kharej server, not on the Iran server.
-- On Iran, `status` checks that the Kharej port is reachable, then sends a test request through the tunnel.
-- In panel mode, the script adds an outbound named `corex-out` instead of the `corex-in` inbound, so nothing needs to be hidden from user links.
+- `8443=443`: forward Iran 8443 to Kharej 443 (choose another control port if necessary).
+- `udp:5353`: UDP forwarding (FRP/Chisel).
+- `both:20000-20005`: forward TCP and UDP for each selected port (FRP/Chisel).
+- `--target-ip 172.20.0.5`: address reachable from the Kharej host, for example a dedicated service/container.
 
-To test the route, run the iperf3 check below with the roles swapped: server on Kharej, client on Iran.
-
-## IKEv2 tunnel
-
-> **For personal use only.** IKE and ESP packets are easy for filtering systems to recognize and can't be disguised. Don't use this mode for a service with many users.
-
-In this mode the link between the two servers is an IKEv2/IPsec tunnel run by strongSwan in the Linux kernel instead of Xray. It is fast and uses little CPU. Users still connect to Xray on the Iran server as before; only the link to Kharej changes. The Kharej server doesn't need Xray at all.
-
-It works in both directions:
+Maximum 256 individual protocol/port mappings. Control and public listener ports cannot overlap. Mapping changes require reconfiguring both endpoints; a predetermined range simplifies adding users/configs later. Existing listeners on the Iran entry host are checked before deployment.
 
 ```bash
-# reverse: Kharej connects to Iran (or pick "IKEv2" at the "Tunnel type" prompt in the menu)
-corex iran --ikev2
-# direct: Iran connects to Kharej
-corex iran --ikev2 --direct --kharej-ip <KHAREJ-IP>
-# Kharej, in both cases
-corex kharej --token 'cx1:...'
+sudo corex iran --engine frp --transport quic --ports '443,udp:5353'
+sudo corex iran --engine frp --transport kcp --ports '443'
+sudo corex iran --engine backhaul --transport wssmux --ports '443' --allow-unverified-peer
+sudo corex iran --engine chisel --ports '443,udp:5353'
 ```
 
-How it works:
+Only one CoreX installation per machine is currently supported. The examples are alternative installs, not concurrent instances.
 
-- Both servers get a `corex0` interface. Iran's Xray sends user traffic from `10.88.0.1`, a routing rule puts it into `corex0`, and the kernel encrypts it to Kharej. Kharej NATs it out to the internet.
-- Xray on Iran resolves domain names with 1.1.1.1 and 8.8.8.8 through the tunnel, so Iran's DNS is never used.
-- UDP `500` and `4500` must be open on the server that receives the connection: Iran in reverse mode, Kharej in direct mode. ESP always goes inside UDP 4500.
-- The server that connects checks the tunnel every 20 seconds and reconnects if it is down. You can set up the two servers in either order.
-- If the server already runs strongSwan, the tunnel goes in its own file, `corex.conf`, next to your existing config. Uninstall removes only that file; strongSwan stays installed.
-- With a panel, the script prints the outbound, routing rule and `dns` block to paste. It doesn't edit the panel by itself in this mode.
+### Panel on Iran: network egress
 
-Before using it, test that IPsec passes on your route. If `corex status` shows the tunnel down while UDP 500/4500 is open, the route is blocking it; use the Xray tunnel instead.
-
-## With a panel
-
-If the Iran server runs a panel, pick `1` and then Panel mode. The script detects the panel itself. After that, traffic from all user inbounds goes through the tunnel, and you keep managing users in the panel as before.
-
-- **Marzban and Marzneshin** are set up automatically:
-  - The script adds the tunnel inbound and a routing rule to the panel's Xray config, then restarts the panel.
-  - On Marzban, the tunnel inbound is put in `XRAY_EXCLUDE_INBOUND_TAGS`, so it doesn't show up in user links. On Marzneshin, don't add it to any service.
-- **PasarGuard and 3x-ui / x-ui** keep their config where the script can't edit it. The script prints JSON to paste into the panel:
-  - PasarGuard: Settings → Cores
-  - x-ui: Xray Configs → Advanced Template
-
-Notes for Marzban and Marzneshin:
-
-- Their default images ship Xray 24.12 and 25.2. The reverse tunnel needs 25.10.15 or newer. The script puts a current Xray in the panel's data folder and points `XRAY_EXECUTABLE_PATH` at it, the same thing `marzban core-update` does.
-- Files are backed up to `/etc/corex/` before any change, and the new config is tested with the panel's own Xray. If the panel doesn't come back up with the tunnel after the restart, the changes are rolled back.
-- After adding inbounds later, run `corex panel-sync`.
-- Marzban and PasarGuard push the same config to their nodes. In reverse mode, users connected to a node don't go through this tunnel, because the Kharej server only connects to the main server. In direct mode, nodes also connect to the Kharej server.
-
-## Without the menu
+For a panel on an existing dedicated Docker bridge, choose its network name:
 
 ```bash
-corex iran                          # standalone
-corex iran --mode panel             # use the panel on this server
-corex iran --transport xhttp --user-port 443
-corex iran --direct --kharej-ip 1.2.3.4   # Iran connects to Kharej
-corex iran --ikev2                  # IKEv2 tunnel instead of Xray (personal use)
-corex kharej --token 'cx1:...'
-corex status                        # on Iran, also sends a test request through the tunnel
-corex token | link                  # print the Kharej command / client link again
-corex panel-sync
-corex uninstall [--purge]           # --purge also removes Xray
+sudo corex iran --layout iran --docker-network my-panel-network
 ```
 
-| Option | Description |
-|---|---|
-| `--panel marzban\|marzneshin\|pasarguard\|xui` | pick the panel instead of auto-detecting it |
-| `--direct --kharej-ip IP` | direct tunnel, Iran connects to Kharej |
-| `--ikev2` | IKEv2/IPsec tunnel between the servers instead of Xray (personal use) |
-| `--tunnel-port`, `--user-port` | default `8443` and `2083` |
-| `--transport ws\|xhttp\|tcp` | user transport, default `ws` |
-| `--public-ip` | Iran IP put in the token, detected by default |
-| `--no-tune` | skip BBR and TCP buffer tuning |
-| `--xray-zip FILE` | install Xray from a local zip |
-| `--dry-run DIR` | only write the config to DIR, change nothing |
+CoreX reads the selected local bridge and IPv4 subnet via Docker; it does not change containers. All forwarded IPv4 traffic sourced from that network is selected, not just one container. Use a dedicated panel-only bridge, not a shared network. The selected CIDR must not overlap routes on Kharej. Test under your container/firewall configuration before production.
 
-## Troubleshooting
+For a non-Docker service with source-binding support:
 
-- **`status` says Kharej is not connected:** the tunnel port has to be open on the Iran server, including in the datacenter's firewall. On the Kharej server, check `journalctl -u xray -n 50`.
-- **Direct mode, `Cannot reach Kharej`:** the port has to be open on the Kharej server. If it is and the test still fails, the route from Iran is being filtered. Use reverse mode.
-- **IKEv2 tunnel is down:** UDP 500 and 4500 have to be open on the server that receives the connection, including in the datacenter's firewall. Check `journalctl -u strongswan -n 50` on both servers. If you see no packets arriving at all, the route is blocking IPsec.
-- **`generated Xray config is invalid`:** the Xray on that server is too old.
-- **The client app won't connect:** update it (it needs VLESS encryption support), or try `--transport tcp`.
-- **`blocked by a finalrule` in the Kharej log:** the config was edited by hand. The `freedom` outbound needs `{"action":"allow"}` in `finalRules`.
+```bash
+sudo corex iran --layout iran
+```
 
-The install log is at `/var/log/corex.log`.
+Configure the application's outbound source address as `10.203.254.1`. CoreX creates this address on its WireGuard interface; only traffic explicitly sourced from it uses the tunnel. A panel that cannot bind its source needs the dedicated bridge layout or another supported isolation mechanism.
 
-## Limitations
+Alternatively choose the explicit private subnet and its interface:
 
-- In a full internet shutdown, this tunnel stops working, like any other.
-- If filtering starts blocking connections from abroad into Iran too, this approach stops working.
-- All users share one TCP connection between the two servers. On a route with heavy packet loss, everyone slows down.
-- The token and `/etc/corex/corex.env` contain the tunnel keys. Don't share them.
+```bash
+sudo corex iran --layout iran --source-cidr 172.20.0.0/24 --source-interface br-example
+```
+
+WireGuard supports reverse (Kharej initiates) and direct (Iran initiates):
+
+```bash
+sudo corex iran --layout iran --direct --kharej-ip <KHAREJ-IP>
+```
+
+The generated policy rule uses a dedicated table (51888), not a host-wide default route replacement. The WireGuard exit enables IPv4 forwarding and adds source-scoped NAT and forwarding rules. IPv4 forwarding may remain enabled after removal to avoid interrupting unrelated services. Removing the source policy restores previous routing; this release has no independent kill switch. If fail-closed routing is required, configure it separately and test it.
+
+## Management
+
+```bash
+sudo corex status
+sudo corex ports
+sudo corex token
+sudo corex uninstall
+```
+
+CoreX owns its own engine user/service, configuration, WireGuard interface and narrowly scoped forwarding rules. Uninstall removes only resources owned by CoreX, preserving panel services and installed engine packages/binaries. The status command checks the systemd service or WireGuard peer status; it is not proof of working client traffic. Test with your panel-created client.
+
+If GitHub downloads are unavailable, copy the exact pinned release archive to the server and use `--archive FILE` on that host. Its checksum is still verified.
+
+## Breaking migration from 1.x/2.x
+
+Use the original release's uninstall procedure on each host first. CoreX 3 refuses to overwrite a legacy installation. Its new `cx3:` tokens are incompatible with previous releases. The old Xray-specific XHTTP/gRPC/mKCP and panel-coupled IKEv2 paths are replaced by the independent engines above. CoreX remains one Bash deployment script, with embedded Python for strict config and token parsing.
+
+## Offline validation
+
+Run `bash tests/smoke.sh` (Python 3.11+, OpenSSL, ssh-keygen, standard Linux tools). It validates all seven reverse-forwarding configurations, two directions and two source-selection variants of WireGuard, port and token rejection, and dry-run cleanup. It does not download engines, run systemd, configure real firewall rules, or demonstrate production throughput.
 
 ## License
 
-MIT
+MIT for this script; see the upstream engine projects for their respective licenses.
