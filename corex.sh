@@ -2,7 +2,7 @@
 # CoreX — panel-independent tunnel orchestrator. MIT.
 set -Eeuo pipefail
 umask 077
-VERSION=3.0.0
+VERSION=3.1.0
 STATE=/etc/corex
 BIN_DIR=/usr/local/lib/corex
 UNIT=/etc/systemd/system/corex-tunnel.service
@@ -14,7 +14,7 @@ PUBLIC_IP=""
 KHAREJ_IP=""
 PORTS=""
 TARGET=127.0.0.1
-TUNNEL_PORT=8443
+TUNNEL_PORT=""
 SOURCE=10.203.254.1/32
 SOURCE_IF=""
 DOCKER_NETWORK=""
@@ -31,6 +31,11 @@ usage(){
  cat <<EOF
 CoreX $VERSION — panel-independent tunnel orchestrator
 
+  egress           Iran: create a local SOCKS5 endpoint with an exit on Kharej
+  kharej           Kharej: paste the pairing token when prompted
+  endpoint | check Iran: show SOCKS5 settings or test the public exit IP
+
+  Advanced:
   iran --layout kharej --engine frp --transport websocket --ports 443,9443=443,udp:5353
   iran --layout kharej --engine backhaul --transport wssmux --ports 443,20000-20020 --allow-unverified-peer
   iran --layout kharej --engine chisel --ports 443,udp:5353
@@ -45,7 +50,7 @@ CoreX $VERSION — panel-independent tunnel orchestrator
   --transport wss|wssmux               Backhaul (peer verification warning)
   --ports SPEC     comma-separated ports, ranges or LOCAL=REMOTE; tcp:/udp:/both: prefixes
   --target-ip IP   existing service address on Kharej (default 127.0.0.1)
-  --tunnel-port N  link receiver port (default 8443)
+  --tunnel-port N  link receiver port (egress: 24461; advanced: 8443)
   --public-ip IP   reachable IPv4 of Iran
   --direct --kharej-ip IP   WireGuard only: Iran initiates
   --source-cidr CIDR --source-interface IF   WireGuard: explicit forwarded panel subnet/interface
@@ -164,7 +169,7 @@ def certificate_ok(s,host):
 def validate(s):
     require(isinstance(s,dict) and s.get('version')==3,'incompatible token')
     engine=s['engine']; layout=s['layout']; tr=s['transport']; dr=s['direction']
-    require((layout=='kharej' and engine in ('frp','backhaul','chisel')) or (layout=='iran' and engine=='wireguard'),'incompatible layout/engine')
+    require((layout=='kharej' and engine in ('frp','backhaul','chisel')) or (layout=='iran' and engine=='wireguard') or (layout=='egress' and engine=='frp' and tr=='websocket'),'incompatible layout/engine')
     require(dr in ('reverse','direct') and (dr=='reverse' or engine=='wireguard'),'direct supported only by WireGuard')
     allowed={'frp':('tcp','websocket','kcp','quic'),'backhaul':('wss','wssmux'),'chisel':('ssh-http',),'wireguard':('udp',)}
     require(tr in allowed[engine],'invalid link transport')
@@ -187,6 +192,11 @@ def validate(s):
             require(proto in ('tcp','udp') and (proto,e) not in seen and e!=tp,'duplicate or tunnel-port collision')
             require(e>=1024 or e in (80,443),'privileged ports allowed: 80 and 443 only')
             seen.add((proto,e))
+        if layout=='egress':
+            require(s['target_ip']=='127.0.0.1' and len(maps)==1 and
+                    maps[0]['protocol']=='tcp' and maps[0]['entry']==maps[0]['target'] and
+                    port(maps[0]['entry'])>=1024,'egress needs one unprivileged TCP port')
+            require(re.fullmatch(r'[0-9a-f]{48}',s['socks_password']) is not None,'invalid SOCKS5 password')
         if engine=='backhaul': require(all(x['protocol']=='tcp' for x in maps) and s.get('allow_unverified') is True,'Backhaul WSS is TCP-only here and requires explicit acceptance of missing certificate verification')
         if engine in ('frp','backhaul'): certificate_ok(s['cert'],host)
         if engine=='chisel': require(re.fullmatch(r'[A-Za-z0-9+/]{43}=',s['fingerprint']) is not None,'invalid chisel fingerprint')
@@ -201,6 +211,8 @@ def generate_iran():
         write('wg.private',a+'\n')
     else:
         s.update(ports=parse_ports(spec),target_ip=ip(target),allow_unverified=unverified=='1')
+        if layout=='egress':
+            s['socks_password']=secrets.token_hex(24)
         if engine in ('frp','backhaul'): s['cert']=tls_cert(s['iran_ip'])
         elif engine=='chisel':
             key=p/'chisel.key'
@@ -215,8 +227,9 @@ def configs(s,role):
     engine=s['engine']; tr=s['transport']; host=s['iran_ip']; tp=s['tunnel_port']; secret=s['secret']; iran=role=='iran'
     maps=s.get('ports',[]); target=s.get('target_ip','127.0.0.1')
     if engine=='frp':
+        egress=s['layout']=='egress'
         if iran:
-            d={'bindAddr':'0.0.0.0','bindPort':tp,'proxyBindAddr':'0.0.0.0','auth':{'method':'token','token':secret},
+            d={'bindAddr':'0.0.0.0','bindPort':tp,'proxyBindAddr':('127.0.0.1' if egress else '0.0.0.0'),'auth':{'method':'token','token':secret},
                'transport':{'tls':{'force':True,'certFile':str(p/'tls.crt'),'keyFile':str(p/'tls.key')}},
                'allowPorts':[{'single':n} for n in sorted({m['entry'] for m in maps})]}
             if tr=='quic': d['quicBindPort']=tp
@@ -227,6 +240,10 @@ def configs(s,role):
                'transport':{'protocol':tr,'tls':{'enable':True,'trustedCaFile':str(p/'tls.crt'),'serverName':host}},
                'proxies':[{'name':f"corex-{m['protocol']}-{m['entry']}",'type':m['protocol'],'localIP':target,
                            'localPort':m['target'],'remotePort':m['entry']} for m in maps]}
+            if egress:
+                d['loginFailExit']=False
+                d['proxies']=[{'name':'corex-egress','type':'tcp','remotePort':maps[0]['entry'],
+                               'plugin':{'type':'socks5','username':'corex','password':s['socks_password']}}]
         write('engine.json',json.dumps(d,indent=2)+'\n')
     elif engine=='backhaul':
         if iran:
@@ -291,20 +308,22 @@ def configs(s,role):
         if (iran and s['direction']=='reverse') or (not iran and s['direction']=='direct'): firewall.append((tp,'udp'))
     elif iran:
         firewall.append((tp,'udp' if engine=='frp' and tr in ('quic','kcp') else 'tcp'))
-        firewall.extend((m['entry'],m['protocol']) for m in maps)
+        if s['layout']!='egress': firewall.extend((m['entry'],m['protocol']) for m in maps)
     write('firewall.tsv',''.join(f'{port} {proto}\n' for port,proto in firewall))
 try:
     if action=='iran':
         s=generate_iran(); configs(s,'iran'); state(dict(s,role='iran'))
         write('token','cx3:'+b64(json.dumps(s,separators=(',',':')).encode())+'\n')
     elif action=='kharej':
-        token=arg[0]; require(token.startswith('cx3:') and len(token)<100000,'invalid token')
+        with os.fdopen(3) as token_file: token=token_file.read(100001).strip()
+        require(token.startswith('cx3:') and len(token)<100000,'invalid token')
         s=json.loads(unb64(token[4:])); validate(s); configs(s,'kharej'); state(dict(s,role='kharej'))
     elif action=='get':
         s=json.loads((p/'state.json').read_text()); print(s[arg[0]])
     elif action=='ports':
         s=json.loads((p/'state.json').read_text())
-        if s['engine']=='wireguard': print('Policy source:',s['source'],'interface:',s['source_interface'] or 'host binding')
+        if s['layout']=='egress': print(f"SOCKS5 on Iran: 127.0.0.1:{s['ports'][0]['entry']}")
+        elif s['engine']=='wireguard': print('Policy source:',s['source'],'interface:',s['source_interface'] or 'host binding')
         else:
             for m in s['ports']: print(f"{m['protocol']} {m['entry']} -> {s['target_ip']}:{m['target']}")
     else: raise ValueError('unknown action')
@@ -347,7 +366,7 @@ install_engine(){
  else
   local exe member
   for exe in $(if [[ "$engine" == frp ]]; then printf 'frps frpc'; else printf 'backhaul'; fi); do
-   member="$(tar -tzf "$tmp/archive" | awk -F/ -v b="$exe" '$NF==b {print; exit}')"
+   member="$(tar -tzf "$tmp/archive" | awk -F/ -v b="$exe" '$NF==b && !found {print; found=1}')"
    [[ -n "$member" ]] || { rm -rf "$tmp"; die "missing binary $exe"; }
    tar -xOzf "$tmp/archive" "$member" > "$tmp/$exe"
    install -m 755 "$tmp/$exe" "$BIN_DIR/$exe"
@@ -506,13 +525,20 @@ print_token(){
  [[ -f "$STATE/token" ]] || die "token available on Iran only"
  printf '\nRun the same CoreX version on Kharej and paste this token (keep private):\n'
  cat "$STATE/token"
- printf '\nOr run: corex kharej --token '\'''
- tr -d '\n' < "$STATE/token"
- printf "'\n"
+ printf '\n'
 }
 instructions(){
  local role engine dr tp tr
  role="$(get role)"; engine="$(get engine)"; dr="$(get direction)"; tp="$(get tunnel_port)"; tr="$(get transport)"
+ if [[ "$(get layout)" == egress ]]; then
+  if [[ "$role" == iran ]]; then
+   info "Allow TCP $tp on Iran for the link from Kharej."
+   info "After pairing, run sudo corex check and sudo corex endpoint on Iran."
+  else
+   info "Run sudo corex check on Iran to confirm traffic exits here."
+  fi
+  return 0
+ fi
  if [[ "$engine" == wireguard ]]; then
   if [[ "$role" == iran ]]; then
    info "Panel stays on Iran. Source policy: $(get source), interface: $(get source_interface)"
@@ -544,17 +570,48 @@ install_self(){
 iran(){
  root; deps
  if [[ -z "$ENGINE" ]]; then if [[ "$LAYOUT" == iran ]]; then ENGINE=wireguard; else ENGINE=frp; fi; fi
+ TUNNEL_PORT=${TUNNEL_PORT:-8443}
  select_docker_source; getip; setup_dir
- [[ "$ENGINE" == wireguard || "$LAYOUT" == kharej ]] || die "layout Iran requires WireGuard"
  generate iran "$STATE" "$ENGINE" "$TRANSPORT" "$LAYOUT" "$DIRECTION" "$PUBLIC_IP" "$KHAREJ_IP" "$TUNNEL_PORT" "$PORTS" "$TARGET" "$SOURCE" "$SOURCE_IF" "$ALLOW_UNVERIFIED"
  deploy; firewall_add; install_self; instructions; print_token
+}
+egress(){
+ LAYOUT=egress
+ ENGINE=frp
+ TRANSPORT=websocket
+ PORTS=${PORTS:-11080}
+ TUNNEL_PORT=${TUNNEL_PORT:-24461}
+ iran
 }
 kharej(){
  root; deps; setup_dir
  if [[ -z "$TOKEN" ]]; then [[ -t 0 ]] || die "provide --token"; read -rsp 'Paste Iran token: ' TOKEN; echo; fi
- generate kharej "$STATE" "$TOKEN"
+ generate kharej "$STATE" 3<<<"$TOKEN"
  unset TOKEN
  deploy; firewall_add; install_self; instructions
+}
+require_egress_iran(){
+ root
+ [[ -f "$STATE/state.json" ]] || die "CoreX not installed"
+ [[ "$(get role)" == iran && "$(get layout)" == egress ]] || die "run this on the Iran host in egress mode"
+}
+endpoint(){
+ require_egress_iran
+ generate ports "$STATE"
+ info "Username: corex"
+ info "Password: $(get socks_password)"
+}
+check(){
+ require_egress_iran
+ dry && die "the exit check requires a live connection"
+ systemctl is-active --quiet corex-tunnel.service || die "CoreX service stopped; run sudo corex status"
+ local port exit_ip
+ port=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["ports"][0]["entry"])' "$STATE/state.json")
+ [[ -n "$(ss -Hltn "src 127.0.0.1 and sport = :$port")" ]] || die "Kharej is not connected; check CoreX on Kharej and TCP $(get tunnel_port) on Iran"
+ exit_ip=$(printf 'proxy = "socks5h://127.0.0.1:%s"\nproxy-user = "corex:%s"\n' "$port" "$(get socks_password)" |
+  curl -q --config - --noproxy '' --proto '=https' --fail --silent --show-error --max-time 10 https://api.ipify.org) ||
+  die "SOCKS5 is listening, but the public exit IP could not be verified"
+ python3 -c 'import ipaddress,sys; print("Public exit IP:", ipaddress.IPv4Address(sys.argv[1]))' "$exit_ip"
 }
 status(){
  [[ -f "$STATE/state.json" ]] || die "CoreX not installed"
@@ -584,7 +641,7 @@ uninstall(){
  info "Removed CoreX tunnel configuration; panel and installed shared packages untouched."
 }
 ask(){ local var="$1" prompt="$2" default="$3" ans; read -rp "$prompt [$default]: " ans; printf -v "$var" '%s' "${ans:-$default}"; }
-menu(){
+advanced_menu(){
  [[ -t 0 ]] || { usage; exit 1; }
  local choice
  echo "CoreX $VERSION | 1) Iran  2) Kharej  3) Status  4) Token  5) Uninstall"
@@ -627,4 +684,26 @@ menu(){
   *) usage;;
  esac
 }
-case "$CMD" in iran) iran;; kharej) kharej;; status) status;; token) print_token;; ports) generate ports "$STATE";; uninstall) uninstall;; menu) menu;; help|-h|--help) usage;; *) die "unknown command: $CMD";; esac
+menu(){
+ [[ -t 0 ]] || { usage; exit 1; }
+ local choice
+ if [[ -f "$STATE/state.json" ]]; then
+  echo "CoreX $VERSION | 1) Status  2) Test exit  3) SOCKS5 settings  4) Pairing token  5) Uninstall"
+  ask choice 'Select' 1
+  case "$choice" in
+   1) status;; 2) check;; 3) endpoint;; 4) print_token;;
+   5) ask choice 'Remove CoreX tunnel? y/N' N; [[ "$choice" != y ]] || uninstall;;
+   *) die "unknown option";;
+  esac
+ else
+  echo "CoreX $VERSION"
+  echo "1) Start on Iran — keep the app here, send its traffic out through Kharej"
+  echo "2) Join from Kharej — paste the pairing token"
+  echo "3) Advanced setup — public port forwarding or WireGuard"
+  ask choice 'Select' 1
+  case "$choice" in
+   1) egress;; 2) kharej;; 3) advanced_menu;; *) die "unknown option";;
+  esac
+ fi
+}
+case "$CMD" in egress) egress;; endpoint) endpoint;; check) check;; iran) iran;; kharej) kharej;; status) status;; token) print_token;; ports) generate ports "$STATE";; uninstall) uninstall;; menu) menu;; help|-h|--help) usage;; *) die "unknown command: $CMD";; esac
