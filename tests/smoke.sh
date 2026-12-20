@@ -72,32 +72,11 @@ assert 'R:0.0.0.0:5353:127.0.0.1:5353/udp' in (p/'kharej/launch.sh').read_text()
 assert len(json.loads((p/'iran/auth.json').read_text()))==1
 print('chisel OK')
 PY
-for direction in reverse direct; do
- for mode in host docker; do
-  d="$TMP/wg-$direction-$mode"; opts=()
-  [[ "$direction" != direct ]] || opts+=(--direct --kharej-ip 198.51.100.2)
-  [[ "$mode" != docker ]] || opts+=(--source-cidr 172.20.0.0/24 --source-interface br-example)
-  corex iran --layout iran --engine wireguard --public-ip 192.0.2.1 "${opts[@]}" --dry-run "$d/iran" >/dev/null
-  corex kharej --token "$(cat "$d/iran/token")" --dry-run "$d/kharej" >/dev/null
-  bash -n "$d/iran/wg-hook.sh"; bash -n "$d/kharej/wg-hook.sh"
-  python3 - "$d" "$direction" "$mode" <<'PY'
-import pathlib,sys
-p=pathlib.Path(sys.argv[1]);i=(p/'iran/corex-wg.conf').read_text();k=(p/'kharej/corex-wg.conf').read_text();hook=(p/'iran/wg-hook.sh').read_text()
-assert 'Table = off' in i and 'Table = off' in k
-assert ('Endpoint = ' in i)==(sys.argv[2]=='direct')
-assert ('Endpoint = ' in k)==(sys.argv[2]=='reverse')
-assert 'table 51888' in hook
-assert ('iif br-example' in hook)==(sys.argv[3]=='docker')
-assert 'ip -4 route add default dev corex-wg table 51888' in hook
-print(p.name,'OK')
-PY
- done
-done
 fail(){ if corex "$@" >/dev/null 2>&1; then echo "expected rejection" >&2; exit 1; fi; }
 fail iran --engine backhaul --ports 443 --public-ip 192.0.2.1 --dry-run "$TMP/unsafe"
 fail iran --engine frp --ports 8443 --public-ip 192.0.2.1 --dry-run "$TMP/collision"
 fail iran --engine frp --ports '443,443' --public-ip 192.0.2.1 --dry-run "$TMP/duplicate"
-fail iran --layout iran --engine wireguard --source-cidr 0.0.0.0/0 --source-interface br-example --public-ip 192.0.2.1 --dry-run "$TMP/unsafe-wg"
+fail iran --engine wireguard --public-ip 192.0.2.1 --dry-run "$TMP/removed-engine"
 fail kharej --token cx3:broken --dry-run "$TMP/invalid"
 fail iran --engine xray --ports 443 --public-ip 192.0.2.1 --dry-run "$TMP/xray"
 corex uninstall --dry-run "$TMP/frp-tcp/iran" >/dev/null
