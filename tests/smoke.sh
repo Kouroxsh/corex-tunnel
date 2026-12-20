@@ -37,6 +37,27 @@ assert s['web_port']==0 and c['web_port']==0
 print(p.name,'OK')
 PY
 done
+d="$TMP/egress"
+corex egress --public-ip 192.0.2.1 --dry-run "$d/iran" >/dev/null
+corex kharej --token "$(cat "$d/iran/token")" --dry-run "$d/kharej" >/dev/null
+python3 - "$d" <<'PYTEST'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+server = json.loads((p / 'iran/engine.json').read_text())
+client = json.loads((p / 'kharej/engine.json').read_text())
+state = json.loads((p / 'iran/state.json').read_text())
+assert server['proxyBindAddr'] == '127.0.0.1'
+assert server['bindPort'] == client['serverPort'] == 24461
+assert server['allowPorts'] == [{'single': 11080}]
+assert client['loginFailExit'] is False
+assert client['proxies'] == [{
+    'name': 'corex-egress', 'type': 'tcp', 'remotePort': 11080,
+    'plugin': {'type': 'socks5', 'username': 'corex', 'password': state['socks_password']},
+}]
+assert (p / 'iran/firewall.tsv').read_text() == '24461 tcp\n'
+assert (p / 'kharej/firewall.tsv').read_text() == ''
+print('egress OK')
+PYTEST
 d="$TMP/chisel"
 corex iran --engine chisel --ports '443,udp:5353' --public-ip 192.0.2.1 --dry-run "$d/iran" >/dev/null
 corex kharej --token "$(cat "$d/iran/token")" --dry-run "$d/kharej" >/dev/null
