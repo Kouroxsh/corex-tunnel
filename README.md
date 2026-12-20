@@ -1,23 +1,34 @@
 # CoreX Tunnel 3.0
 
-A Bash-based, panel-independent tunnel orchestrator. CoreX installs and manages existing networking engines; it is not itself a proxy protocol, does not require Xray, and never creates client credentials, subscriptions, or panel inbounds. It does not patch, upgrade, restart, or otherwise modify a panel.
+Keep your app or panel on Iran and send selected TCP traffic out through Kharej. CoreX uses FRP to create an authenticated SOCKS5 endpoint on the Iran host.
 
-> Development draft. Offline configuration tests pass; real two-host interoperability, firewall behavior and performance/filtering must be verified before production.
+## Start here
 
-## Two layouts
+1. Download the same `corex.sh` on both Linux hosts. Run `sudo bash corex.sh` on Iran and choose **Start on Iran**. Allow **TCP 24461** from Kharej in Iran's firewall.
+2. Run `sudo bash corex.sh` on Kharej. Choose **Join from Kharej** and paste the pairing token. Keep the token private.
+3. On Iran, run `sudo corex check` to see the public exit IPv4. Run `sudo corex endpoint` for the SOCKS5 address, username and password. Add those settings to the app's outbound proxy and route the traffic you want through it.
+
+The SOCKS5 listener binds only to `127.0.0.1:11080`. An app on the Iran host can use it directly. Apps in a separate network namespace cannot reach the host loopback through their own loopback. This mode forwards TCP and resolves proxied domain names at the exit when the app sends a domain name to SOCKS5. The built-in check tests the SOCKS5 path. Verify app routing separately with a real client.
+
+CoreX does not change panel configuration, client credentials or subscriptions. For an existing 3X-UI inbound, add a SOCKS outbound in the panel's Xray configuration and route the existing inbound tag to it.
+
+For unattended installs, the Iran command is `sudo bash corex.sh egress` (optional `--public-ip`, `--tunnel-port`, `--ports`, `--open-firewall` and `--archive`). On Kharej, `sudo bash corex.sh kharej` prompts privately for the token. Use the same CoreX version on both ends for the new mode.
+
+## Advanced setup
 
 | Panel location | Mode | How it works |
 | --- | --- | --- |
+| Iran | FRP SOCKS5 egress | The Iran app sends selected TCP traffic to a local SOCKS5 endpoint that exits through Kharej. |
 | Kharej (outside) | Reverse port forwarding | CoreX listens on chosen public ports in Iran and forwards TCP/UDP to existing service ports on Kharej. Keep the panel on Kharej; set Iran's public IP as the advertised client address in the panel. |
 | Iran | WireGuard source-policy egress | CoreX routes traffic from a dedicated panel Docker bridge or an explicitly bound source address to the Kharej exit. It leaves the host's default route unchanged. |
 
-For the first layout, virtually any TCP/UDP service can be forwarded. For the second, the panel/application must either live on a selected dedicated Docker network or support binding outbound connections to an explicit IPv4 source address. This is not a universal interception of arbitrary host processes. IPv6 and any DNS traffic sent outside the selected source policy are not tunneled.
+Reverse port forwarding works with virtually any TCP/UDP service. For WireGuard egress, the panel/application must either live on a selected dedicated Docker network or support binding outbound connections to an explicit IPv4 source address. This is not a universal interception of arbitrary host processes. IPv6 and any DNS traffic sent outside the selected source policy are not tunneled.
 
 ## Available engines
 
 | Engine | Link transports | Panel location | Traffic |
 | --- | --- | --- | --- |
-| FRP 0.72.1 | WebSocket (default), TCP+TLS, KCP+TLS, QUIC+TLS | Kharej | TCP and UDP port forwarding |
+| FRP 0.72.1 | WebSocket (default), TCP+TLS, KCP+TLS, QUIC+TLS | Iran or Kharej | TCP SOCKS5 egress or TCP/UDP port forwarding |
 | Backhaul 0.7.2 | WSS, WSSMux | Kharej | TCP forwarding |
 | Chisel 1.12.0 | SSH-encrypted link over HTTP/WebSocket | Kharej | TCP and UDP port forwarding |
 | WireGuard | Authenticated UDP | Iran | IPv4 source-policy routing, reverse or direct |
@@ -26,16 +37,9 @@ FRP uses a generated self-signed certificate trusted explicitly by the other end
 
 Third-party binaries are downloaded from pinned official release URLs and verified against hardcoded publisher release SHA-256 digests before extraction. No engine source or binary is redistributed in this repository; upstream licenses apply to the corresponding engines.
 
-## Quick setup
+### Manual engine selection
 
-Download the same version of the script on both Linux servers (amd64 or arm64, systemd). For this draft use the branch URL:
-
-```bash
-curl -fL https://raw.githubusercontent.com/Kouroxsh/corex-tunnel/corex-multi-transport/corex.sh -o /tmp/corex.sh
-sudo bash /tmp/corex.sh
-```
-
-Choose Iran, panel location, engine and transport. Provide the public listener ports or the panel source network. Read the resulting `cx3:` token. On Kharej, run the same script and select Kharej, then paste the token. CoreX installs the appropriate engine, writes the configuration and starts its own service. Use `corex status` afterwards.
+Choose **Advanced setup** to select the panel location, engine and transport. CoreX supports Linux on amd64 and arm64 with systemd. Provide the public listener ports or the panel source network. Read the resulting `cx3:` token. On Kharej, run the same script and select Kharej, then paste the token. CoreX installs the appropriate engine, writes the configuration and starts its own service. Use `corex status` afterwards.
 
 Keep pairing tokens private: they contain credentials and in WireGuard mode the Kharej private key. Transfer them over a trusted channel. The token can be pasted through the interactive menu instead of putting it into shell history.
 
@@ -101,6 +105,8 @@ The generated policy rule uses a dedicated table (51888), not a host-wide defaul
 
 ```bash
 sudo corex status
+sudo corex check     # Iran-side SOCKS5 exit test
+sudo corex endpoint  # private SOCKS5 credentials
 sudo corex ports
 sudo corex token
 sudo corex uninstall
@@ -116,7 +122,7 @@ Use the original release's uninstall procedure on each host first. CoreX 3 refus
 
 ## Offline validation
 
-Run `bash tests/smoke.sh` (Python 3.11+, OpenSSL, ssh-keygen, standard Linux tools). It validates all seven reverse-forwarding configurations, two directions and two source-selection variants of WireGuard, port and token rejection, and dry-run cleanup. It does not download engines, run systemd, configure real firewall rules, or demonstrate production throughput.
+Run `bash tests/smoke.sh` (Python 3.11+, OpenSSL, ssh-keygen, standard Linux tools). It validates the SOCKS5 egress configuration, seven reverse-forwarding configurations, two directions and two source-selection variants of WireGuard, port and token rejection, and dry-run cleanup. It does not download engines, run systemd, configure real firewall rules, or demonstrate production throughput.
 
 ## License
 
