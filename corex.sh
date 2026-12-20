@@ -27,6 +27,8 @@ usage(){
 CoreX $VERSION — panel-independent tunnel orchestrator
 
   egress           Iran: create a local SOCKS5 endpoint with an exit on Kharej
+  forward          Iran: choose an engine and ports to forward to Kharej
+  forward --engine frp --ports 8080,8443=443
   kharej           Kharej: paste the pairing token when prompted
   endpoint | check Iran: show SOCKS5 settings or test the public exit IP
 
@@ -34,7 +36,6 @@ CoreX $VERSION — panel-independent tunnel orchestrator
   iran --layout kharej --engine frp --transport websocket --ports 443,9443=443,udp:5353
   iran --layout kharej --engine backhaul --transport wssmux --ports 443,20000-20020 --allow-unverified-peer
   iran --layout kharej --engine chisel --ports 443,udp:5353
-  kharej --token CX3_TOKEN
   token | status | ports | uninstall
 
   --layout kharej  panel on Kharej; generic TCP/UDP port forwarding
@@ -43,7 +44,7 @@ CoreX $VERSION — panel-independent tunnel orchestrator
   --transport wss|wssmux               Backhaul (peer verification warning)
   --ports SPEC     comma-separated ports, ranges or LOCAL=REMOTE; tcp:/udp:/both: prefixes
   --target-ip IP   existing service address on Kharej (default 127.0.0.1)
-  --tunnel-port N  link receiver port (egress: 24461; advanced: 8443)
+  --tunnel-port N  link receiver port (egress and forward: 24461; iran: 8443)
   --public-ip IP   reachable IPv4 of Iran
   --open-firewall           opt in to adding required ports in active UFW/firewalld
   --allow-unverified-peer    required for Backhaul WSS due to upstream certificate verification behavior
@@ -430,7 +431,7 @@ instructions(){
   info "The existing panel/service must listen on the mapped target ports. No panel restart or configuration edits."
   generate ports "$STATE"
  fi
- info "Test forwarding with a client for the service on Kharej."
+ info "After pairing, test with a client connecting to the selected public port on Iran."
 }
 install_self(){
  dry && return 0
@@ -510,54 +511,86 @@ uninstall(){
  info "Removed CoreX tunnel configuration; panel and installed shared packages untouched."
 }
 ask(){ local var="$1" prompt="$2" default="$3" ans; read -rp "$prompt [$default]: " ans; printf -v "$var" '%s' "${ans:-$default}"; }
-advanced_menu(){
- [[ -t 0 ]] || { usage; exit 1; }
+select_forward_engine(){
  local choice
- echo "CoreX $VERSION | 1) Iran  2) Kharej  3) Status  4) Token  5) Uninstall"
- ask choice 'Select' 1
+ echo "1) FRP — TCP and UDP"
+ echo "2) Chisel — TCP and UDP"
+ echo "3) Backhaul — TCP"
+ ask choice 'Engine' 1
  case "$choice" in
-  1)
-   ask ENGINE 'Engine: frp / backhaul / chisel' frp
-   case "$ENGINE" in
-     frp) ask TRANSPORT 'Transport: websocket / tcp / kcp / quic' websocket;;
-     backhaul) ask TRANSPORT 'Transport: wss / wssmux' wssmux
-       info "Warning: upstream Backhaul WSS skips peer certificate verification."
-       local confirm; ask confirm 'Accept this limitation? y/N' N; [[ "$confirm" == y ]] || die "choose FRP or Chisel instead"; ALLOW_UNVERIFIED=1;;
-     chisel) TRANSPORT=ssh-http;;
-     *) die "unknown engine";;
-   esac
-   ask PORTS 'Service ports (comma-separated, ranges, UDP prefix)' 443
-   ask TARGET 'Service IP on Kharej' 127.0.0.1
-   ask TUNNEL_PORT 'Tunnel receiver port' 8443
-   local fw; ask fw 'Open selected ports in active local firewall? y/N' N; [[ "$fw" != y ]] || OPEN_FW=1
-   iran;;
-  2) local fw; ask fw "Open required ports in active local firewall? y/N" N; [[ "$fw" != y ]] || OPEN_FW=1; kharej;;
-  3) status;;
-  4) print_token;;
-  5) local yes; ask yes 'Remove only CoreX tunnel? y/N' N; [[ "$yes" == y ]] && uninstall;;
-  *) usage;;
+  1) ENGINE=frp;;
+  2) ENGINE=chisel;;
+  3) ENGINE=backhaul;;
+  *) die "unknown engine option";;
  esac
+}
+forward(){
+ local advanced=${1:-0}
+ LAYOUT=kharej
+ TUNNEL_PORT=${TUNNEL_PORT:-24461}
+ if [[ -z "$ENGINE" ]]; then
+  if [[ -t 0 ]]; then select_forward_engine; else ENGINE=frp; fi
+ fi
+ if [[ "$ENGINE" == backhaul && "$ALLOW_UNVERIFIED" != 1 ]]; then
+  info "Backhaul WSS does not verify the peer certificate. Use FRP or Chisel for verified peers."
+  [[ -t 0 ]] || die "Backhaul requires --allow-unverified-peer"
+  local confirm
+  ask confirm 'Use Backhaul anyway? y/N' N
+  [[ "$confirm" == y ]] || die "setup cancelled"
+  ALLOW_UNVERIFIED=1
+ fi
+ if ((advanced)); then
+  case "$ENGINE" in
+   frp) ask TRANSPORT 'Link transport (websocket, tcp, kcp or quic)' "${TRANSPORT:-websocket}";;
+   backhaul) ask TRANSPORT 'Link transport (wss or wssmux)' "${TRANSPORT:-wssmux}";;
+  esac
+  ask TARGET 'Service IP on Kharej' "$TARGET"
+  ask TUNNEL_PORT 'Link port on Iran' "$TUNNEL_PORT"
+ fi
+ if [[ -z "$PORTS" ]]; then
+  [[ -t 0 ]] || die "provide --ports, e.g. --ports 8080"
+  local example='8080 or 8443=443'
+  [[ "$ENGINE" == backhaul ]] || example+=',udp:5353'
+  ask PORTS "Ports to forward (e.g. $example)" ""
+  [[ -n "$PORTS" ]] || die "enter at least one service port"
+ fi
+ if ((advanced)); then
+  local fw
+  ask fw 'Open required ports in active local firewall? y/N' N
+  [[ "$fw" != y ]] || OPEN_FW=1
+ fi
+ iran
 }
 menu(){
  [[ -t 0 ]] || { usage; exit 1; }
  local choice
  if [[ -f "$STATE/state.json" ]]; then
-  echo "CoreX $VERSION | 1) Status  2) Test exit  3) SOCKS5 settings  4) Pairing token  5) Uninstall"
+  local role layout
+  role="$(get role)"; layout="$(get layout)"
+  echo "CoreX $VERSION"
+  echo "1) Status"
+  [[ "$role" != iran ]] || echo "2) Pairing token"
+  if [[ "$role" == iran && "$layout" == egress ]]; then
+   echo "3) Test exit"
+   echo "4) SOCKS5 settings"
+  fi
+  echo "5) Uninstall"
   ask choice 'Select' 1
   case "$choice" in
-   1) status;; 2) check;; 3) endpoint;; 4) print_token;;
+   1) status;; 2) print_token;; 3) check;; 4) endpoint;;
    5) ask choice 'Remove CoreX tunnel? y/N' N; [[ "$choice" != y ]] || uninstall;;
    *) die "unknown option";;
   esac
  else
   echo "CoreX $VERSION"
-  echo "1) Start on Iran — keep the app here, send its traffic out through Kharej"
+  echo "1) App on Iran — send TCP traffic out through Kharej"
   echo "2) Join from Kharej — paste the pairing token"
-  echo "3) Advanced setup — public port forwarding"
+  echo "3) App on Kharej — forward public ports from Iran"
+  echo "4) Advanced port forwarding"
   ask choice 'Select' 1
   case "$choice" in
-   1) egress;; 2) kharej;; 3) advanced_menu;; *) die "unknown option";;
+   1) egress;; 2) kharej;; 3) forward;; 4) forward 1;; *) die "unknown option";;
   esac
  fi
 }
-case "$CMD" in egress) egress;; endpoint) endpoint;; check) check;; iran) iran;; kharej) kharej;; status) status;; token) print_token;; ports) generate ports "$STATE";; uninstall) uninstall;; menu) menu;; help|-h|--help) usage;; *) die "unknown command: $CMD";; esac
+case "$CMD" in forward) forward;; egress) egress;; endpoint) endpoint;; check) check;; iran) iran;; kharej) kharej;; status) status;; token) print_token;; ports) generate ports "$STATE";; uninstall) uninstall;; menu) menu;; help|-h|--help) usage;; *) die "unknown command: $CMD";; esac
