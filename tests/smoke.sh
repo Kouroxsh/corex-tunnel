@@ -72,10 +72,36 @@ assert 'R:0.0.0.0:5353:127.0.0.1:5353/udp' in (p/'kharej/launch.sh').read_text()
 assert len(json.loads((p/'iran/auth.json').read_text()))==1
 print('chisel OK')
 PY
+for engine in frp chisel backhaul; do
+ d="$TMP/forward-$engine"
+ opts=()
+ [[ "$engine" != backhaul ]] || opts+=(--allow-unverified-peer)
+ corex forward --engine "$engine" --ports '8080,9443=443' --public-ip 192.0.2.1 "${opts[@]}" --dry-run "$d/iran" >/dev/null
+ corex kharej --token "$(cat "$d/iran/token")" --dry-run "$d/kharej" >/dev/null
+ python3 - "$d" "$engine" <<'PYTEST'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+state = json.loads((p / 'iran/state.json').read_text())
+joined = json.loads((p / 'kharej/state.json').read_text())
+assert state['engine'] == sys.argv[2]
+assert state['transport'] == {'frp': 'websocket', 'chisel': 'ssh-http', 'backhaul': 'wssmux'}[sys.argv[2]]
+assert state['layout'] == 'kharej'
+assert state['tunnel_port'] == 24461
+assert state['target_ip'] == '127.0.0.1'
+assert state['ports'] == [
+    {'protocol': 'tcp', 'entry': 8080, 'target': 8080},
+    {'protocol': 'tcp', 'entry': 9443, 'target': 443},
+]
+assert joined == dict(state, role='kharej')
+print(p.name, 'OK')
+PYTEST
+done
 fail(){ if corex "$@" >/dev/null 2>&1; then echo "expected rejection" >&2; exit 1; fi; }
 fail iran --engine backhaul --ports 443 --public-ip 192.0.2.1 --dry-run "$TMP/unsafe"
 fail iran --engine frp --ports 8443 --public-ip 192.0.2.1 --dry-run "$TMP/collision"
 fail iran --engine frp --ports '443,443' --public-ip 192.0.2.1 --dry-run "$TMP/duplicate"
+fail forward --engine backhaul --ports 8080 --public-ip 192.0.2.1 --dry-run "$TMP/forward-backhaul-no-consent"
+fail forward --engine backhaul --ports udp:5353 --allow-unverified-peer --public-ip 192.0.2.1 --dry-run "$TMP/forward-backhaul-udp"
 fail iran --engine wireguard --public-ip 192.0.2.1 --dry-run "$TMP/removed-engine"
 fail kharej --token cx3:broken --dry-run "$TMP/invalid"
 fail iran --engine xray --ports 443 --public-ip 192.0.2.1 --dry-run "$TMP/xray"
