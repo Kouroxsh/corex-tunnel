@@ -1,10 +1,10 @@
-# CoreX Tunnel 3.0
+# CoreX Tunnel 3.1
 
 Keep your app or panel on Iran and send selected TCP traffic out through Kharej. CoreX uses FRP to create an authenticated SOCKS5 endpoint on the Iran host.
 
 ## Start here
 
-1. Download the same `corex.sh` on both Linux hosts. Run `sudo bash corex.sh` on Iran and choose **Start on Iran**. Allow **TCP 24461** from Kharej in Iran's firewall.
+1. Download the same `corex.sh` on both Linux hosts. Run `sudo bash corex.sh` on Iran and choose **App on Iran**. Allow **TCP 24461** from Kharej in Iran's firewall.
 2. Run `sudo bash corex.sh` on Kharej. Choose **Join from Kharej** and paste the pairing token. Keep the token private.
 3. On Iran, run `sudo corex check` to see the public exit IPv4. Run `sudo corex endpoint` for the SOCKS5 address, username and password. Add those settings to the app's outbound proxy and route the traffic you want through it.
 
@@ -14,12 +14,13 @@ CoreX does not change panel configuration, client credentials or subscriptions. 
 
 For unattended installs, the Iran command is `sudo bash corex.sh egress` (optional `--public-ip`, `--tunnel-port`, `--ports`, `--open-firewall` and `--archive`). On Kharej, `sudo bash corex.sh kharej` prompts privately for the token. Use the same CoreX version on both ends for the new mode.
 
-## Advanced setup
+## App on Kharej: forward public ports from Iran
 
-| Panel location | Mode | How it works |
-| --- | --- | --- |
-| Iran | FRP SOCKS5 egress | The Iran app sends selected TCP traffic to a local SOCKS5 endpoint that exits through Kharej. |
-| Kharej (outside) | Reverse port forwarding | CoreX listens on chosen public ports in Iran and forwards TCP/UDP to existing service ports on Kharej. Keep the panel on Kharej; set Iran's public IP as the advertised client address in the panel. |
+1. On Iran, run `sudo bash corex.sh` and choose **App on Kharej**. Pick FRP, Chisel or Backhaul and enter the service ports, for example `8080`. CoreX uses port **24461/TCP** for the link and targets the same service port on Kharej's loopback by default.
+2. On Kharej, run the same script, choose **Join from Kharej**, and paste the token. Allow the link port and selected service ports in Iran's firewall.
+3. Test by connecting to the public service port on Iran using your normal client.
+
+For the command line, use `sudo bash corex.sh forward --engine frp --ports 8080` on Iran. Replace `frp` with `chisel` or `backhaul` as needed. Backhaul accepts TCP only and prompts for acknowledgment of its certificate-verification limitation.
 
 ## Available engines
 
@@ -33,15 +34,15 @@ FRP uses a generated self-signed certificate trusted explicitly by the other end
 
 Third-party binaries are downloaded from pinned official release URLs and verified against hardcoded publisher release SHA-256 digests before extraction. No engine source or binary is redistributed in this repository; upstream licenses apply to the corresponding engines.
 
-### Manual engine selection
+## Advanced port forwarding
 
-Choose **Advanced setup** to select an engine and transport for public port forwarding. CoreX supports Linux on amd64 and arm64 with systemd. Provide the public listener ports. Read the resulting `cx3:` token. On Kharej, run the same script and select Kharej, then paste the token. CoreX installs the appropriate engine, writes the configuration and starts its own service. Use `corex status` afterwards.
+Choose **Advanced port forwarding** on Iran if you need to change the link transport, link port, service destination or local firewall settings. CoreX supports Linux on amd64 and arm64 with systemd. The `iran` CLI keeps its original default link port of 8443.
 
 Keep pairing tokens private: they contain credentials. Transfer them over a trusted channel. The token can be pasted through the interactive menu instead of putting it into shell history.
 
 Local UFW/firewalld modifications are optional (`--open-firewall`); confirm only the appropriate public service ports are exposed. Datacenter/cloud firewall rules may still require an administrator to open the listed ports. Never map a panel admin port unless you intentionally want it reachable.
 
-### Panel on Kharej: rapid forwarding
+### Port mapping examples
 
 ```bash
 sudo corex iran --engine frp --transport websocket --ports '443,20000-20020' --open-firewall
